@@ -17,6 +17,8 @@ use crate::storage::rocksdb_wrapper::{
     ColumnFamily, ColumnFamilyDefinition, Db, DbOptions, Iter, ReadableTransaction, Reader,
     Transaction,
 };
+#[cfg(feature = "vault")]
+use crate::storage::rocksdb_wrapper::{VaultKey, VaultOptions};
 use crate::storage::{DEFAULT_BULK_LOAD_BATCH_SIZE, map_thread_result};
 use rustc_hash::{FxBuildHasher, FxHashSet};
 #[cfg(feature = "rdf-12")]
@@ -47,6 +49,29 @@ const DPOS_CF: &str = "dpos";
 const DOSP_CF: &str = "dosp";
 const GRAPHS_CF: &str = "graphs";
 const DEFAULT_CF: &str = "default";
+// Column families of a vault-enabled store, declared only when a vault key is
+// given. The first two are sealed by oxnative, the others are plain: their
+// confidentiality comes from keyed ids in the keys.
+#[cfg(feature = "vault")]
+#[cfg_attr(not(test), expect(dead_code, reason = "RED scaffolding, P1 (#19)"))]
+const VAULT_TERMS_CF: &str = "vault_terms";
+#[cfg(feature = "vault")]
+#[cfg_attr(not(test), expect(dead_code, reason = "RED scaffolding, P1 (#19)"))]
+const VAULT_META_CF: &str = "vault_meta";
+#[cfg(feature = "vault")]
+#[cfg_attr(not(test), expect(dead_code, reason = "RED scaffolding, P1 (#19)"))]
+const VAULT_PLAIN_CFS: [&str; 10] = [
+    "vault_graphs",
+    "vault_spog",
+    "vault_posg",
+    "vault_ospg",
+    "vault_gspo",
+    "vault_gpos",
+    "vault_gosp",
+    "vault_dspo",
+    "vault_dpos",
+    "vault_dosp",
+];
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RocksDbStorageOptions {
@@ -99,6 +124,40 @@ impl RocksDbStorage {
 
     pub fn open_read_only(path: &Path) -> Result<Self, StorageError> {
         Self::setup(Db::open_read_only(path, Self::column_families())?)
+    }
+
+    /// RED scaffolding (P1 (#19)): opens through the vault entry point, but
+    /// does not yet declare the vault column families.
+    #[cfg(feature = "vault")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "RED scaffolding, P1 (#19)"))]
+    pub fn open_with_vault(
+        path: &Path,
+        options: RocksDbStorageOptions,
+        key: VaultKey,
+    ) -> Result<Self, StorageError> {
+        Self::setup(Db::open_read_write_with_vault(
+            path,
+            Self::column_families(),
+            options.into(),
+            VaultOptions {
+                key,
+                vault_column_families: Vec::new(),
+            },
+        )?)
+    }
+
+    /// RED scaffolding (P1 (#19)), see [`Self::open_with_vault`].
+    #[cfg(feature = "vault")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "RED scaffolding, P1 (#19)"))]
+    pub fn open_read_only_with_vault(path: &Path, key: VaultKey) -> Result<Self, StorageError> {
+        Self::setup(Db::open_read_only_with_vault(
+            path,
+            Self::column_families(),
+            VaultOptions {
+                key,
+                vault_column_families: Vec::new(),
+            },
+        )?)
     }
 
     fn column_families() -> Vec<ColumnFamilyDefinition> {
@@ -1812,6 +1871,85 @@ mod tests {
         assert!(storage.snapshot().is_empty()?);
         storage.snapshot().validate()?;
 
+        Ok(())
+    }
+
+    #[cfg(feature = "vault")]
+    fn vault_key() -> VaultKey {
+        VaultKey::new([0x42; 32])
+    }
+
+    #[cfg(feature = "vault")]
+    #[test]
+    #[expect(clippy::panic_in_result_fn)]
+    fn open_with_vault_declares_the_vault_column_families() -> Result<(), StorageError> {
+        let path = TempDir::new()?;
+        let storage = RocksDbStorage::open_with_vault(
+            path.as_ref(),
+            RocksDbStorageOptions::default(),
+            vault_key(),
+        )?;
+        for name in [VAULT_TERMS_CF, VAULT_META_CF] {
+            assert!(storage.db.column_family(name)?.is_sealed(), "{name}");
+        }
+        for name in VAULT_PLAIN_CFS {
+            assert!(!storage.db.column_family(name)?.is_sealed(), "{name}");
+        }
+        // The plain column families are not sealed either.
+        assert!(!storage.id2str_cf.is_sealed());
+        assert!(!storage.spog_cf.is_sealed());
+        Ok(())
+    }
+
+    #[test]
+    #[expect(clippy::panic_in_result_fn)]
+    fn plain_open_declares_no_vault_column_families() -> Result<(), StorageError> {
+        let path = TempDir::new()?;
+        let storage = RocksDbStorage::open(path.as_ref())?;
+        for name in ["vault_terms", "vault_meta", "vault_graphs", "vault_spog"] {
+            assert!(storage.db.column_family(name).is_err(), "{name}");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "vault")]
+    #[test]
+    #[expect(clippy::panic_in_result_fn)]
+    fn bulk_load_works_on_db_with_vault_cfs_and_no_vault_quads() -> Result<(), StorageError> {
+        let example = NamedNodeRef::new_unchecked("http://example.com/1");
+        let example2 = NamedNodeRef::new_unchecked("http://example.com/2");
+        let default_quad = QuadRef::new(example, example, example, GraphNameRef::DefaultGraph);
+        let named_graph_quad = QuadRef::new(example, example2, example2, example);
+        let path = TempDir::new()?;
+        {
+            let storage = RocksDbStorage::open_with_vault(
+                path.as_ref(),
+                RocksDbStorageOptions::default(),
+                vault_key(),
+            )?;
+            // The vault column families exist, and stay empty: only plain quads are loaded.
+            let vault_terms = storage.db.column_family(VAULT_TERMS_CF)?;
+            let vault_spog = storage.db.column_family("vault_spog")?;
+            let mut loader = storage.bulk_loader();
+            loader.load_batch(
+                vec![default_quad.into_owned(), named_graph_quad.into_owned()],
+                1,
+            )?;
+            loader.commit()?;
+            let snapshot = storage.snapshot();
+            assert_eq!(snapshot.len()?, 2);
+            assert!(snapshot.contains(&EncodedQuad::from(default_quad))?);
+            assert!(snapshot.contains(&EncodedQuad::from(named_graph_quad))?);
+            assert!(snapshot.contains_named_graph(&EncodedTerm::from(example))?);
+            snapshot.validate()?;
+            assert!(storage.db.snapshot().is_empty(&vault_terms)?);
+            assert!(storage.db.snapshot().is_empty(&vault_spog)?);
+            storage.flush()?;
+        }
+        let storage = RocksDbStorage::open_read_only_with_vault(path.as_ref(), vault_key())?;
+        let snapshot = storage.snapshot();
+        assert_eq!(snapshot.len()?, 2);
+        assert!(snapshot.contains(&EncodedQuad::from(named_graph_quad))?);
         Ok(())
     }
 }

@@ -20,6 +20,9 @@ rocksdb = ["oxrocksdb-sys"]
 # "rocksdb" when both are enabled. Either one enables on-disk storage
 # (`Store::open` and friends), see build.rs.
 oxnative = ["dep:oxnative"]
+# Encrypted-at-rest vaulted graphs (off by default), on top of the oxnative
+# backend and its own "vault" feature.
+vault = ["oxnative", "oxnative/vault"]
 js = ["getrandom/wasm_js", "oxsdatatypes/js", "js-sys"]
 http-client = ["oxhttp"]
 http-client-native-tls = ["http-client", "oxhttp/native-tls"]
