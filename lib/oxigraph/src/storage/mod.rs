@@ -36,6 +36,8 @@ mod rocksdb_wrapper;
 #[path = "oxnative_wrapper.rs"]
 mod rocksdb_wrapper;
 pub mod small_string;
+#[cfg(all(not(target_family = "wasm"), feature = "vault"))]
+mod vault;
 
 pub const DEFAULT_BULK_LOAD_BATCH_SIZE: usize = 1_000_000;
 
