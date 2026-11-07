@@ -3,11 +3,67 @@
 //!
 //! Pure functions, no I/O. See oxnative issue #18 for the design.
 
+// Not wired into the store yet: the routing lands in the next phases.
+#![allow(dead_code)]
+
 use crate::model::{GraphNameRef, TermRef};
-use crate::storage::StorageError;
-use crate::storage::numeric_encoder::{EncodedTerm, StrHash};
+use crate::storage::binary_encoder::{TermReader, write_term};
+use crate::storage::numeric_encoder::{EncodedTerm, StrHash, insert_term};
+use crate::storage::{CorruptionError, StorageError};
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
 use std::collections::BTreeSet;
 use zeroize::Zeroizing;
+
+const TERM_DOMAIN: &[u8] = b"oxigraph-vault-term-v1\0";
+const POLICY_VERSION: u8 = 1;
+const RECORD_VERSION: u8 = 1;
+const RECORD_BLOCK: usize = 32;
+
+#[expect(clippy::cast_possible_truncation)]
+fn write_varint(sink: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        sink.push((v & 0x7f) as u8 | 0x80);
+        v >>= 7;
+    }
+    sink.push(v as u8);
+}
+
+fn corrupt(msg: &str) -> StorageError {
+    CorruptionError::msg(format!("Invalid vault term record: {msg}")).into()
+}
+
+/// Reads a canonical (shortest form) varint.
+fn read_varint(buf: &mut &[u8]) -> Result<u64, StorageError> {
+    let mut v = 0_u64;
+    for i in 0..10 {
+        let (&b, rest) = buf
+            .split_first()
+            .ok_or_else(|| corrupt("truncated varint"))?;
+        *buf = rest;
+        if i == 9 && b > 1 {
+            return Err(corrupt("varint overflow"));
+        }
+        v |= u64::from(b & 0x7f) << (7 * i);
+        if b & 0x80 == 0 {
+            if b == 0 && i > 0 {
+                return Err(corrupt("non canonical varint"));
+            }
+            return Ok(v);
+        }
+    }
+    Err(corrupt("varint too long"))
+}
+
+fn read_bytes<'a>(buf: &mut &'a [u8], len: u64) -> Result<&'a [u8], StorageError> {
+    let len = usize::try_from(len).map_err(|_| corrupt("length overflow"))?;
+    if len > buf.len() {
+        return Err(corrupt("truncated"));
+    }
+    let (a, b) = buf.split_at(len);
+    *buf = b;
+    Ok(a)
+}
 
 /// Which graphs are stored in the vault. Fixed when the store is created.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -24,13 +80,35 @@ pub struct VaultPolicy {
 
 impl VaultPolicy {
     /// Total function: does a quad in this graph go to the vault?
-    pub fn is_vaulted(&self, _graph_name: GraphNameRef<'_>) -> bool {
-        todo!("P2: VaultPolicy::is_vaulted")
+    pub fn is_vaulted(&self, graph_name: GraphNameRef<'_>) -> bool {
+        match graph_name {
+            GraphNameRef::DefaultGraph => self.default_graph,
+            GraphNameRef::BlankNode(_) => self.blank_node_graphs,
+            GraphNameRef::NamedNode(n) => {
+                let iri = n.as_str();
+                self.graphs.contains(iri)
+                    || self
+                        .graph_prefixes
+                        .iter()
+                        .any(|p| iri.starts_with(p.as_str()))
+            }
+        }
     }
 
     /// Order independent, versioned, length-prefixed serialization.
     pub fn to_canonical_bytes(&self) -> Vec<u8> {
-        todo!("P2: VaultPolicy::to_canonical_bytes")
+        let mut out = vec![
+            POLICY_VERSION,
+            u8::from(self.default_graph) | (u8::from(self.blank_node_graphs) << 1),
+        ];
+        for set in [&self.graphs, &self.graph_prefixes] {
+            write_varint(&mut out, set.len() as u64);
+            for s in set {
+                write_varint(&mut out, s.len() as u64);
+                out.extend_from_slice(s.as_bytes());
+            }
+        }
+        out
     }
 }
 
@@ -40,7 +118,6 @@ pub struct VaultId(pub [u8; 16]);
 
 /// Keyed HMAC-SHA256 state computing [`VaultId`]s.
 pub struct VaultHasher {
-    #[allow(dead_code)]
     k_id: Zeroizing<[u8; 32]>,
 }
 
@@ -52,8 +129,31 @@ impl VaultHasher {
     }
 
     /// `HMAC-SHA256(k_id, "oxigraph-vault-term-v1\0" || write_term(t))[..16]`
-    pub fn id(&self, _term: &EncodedTerm) -> VaultId {
-        todo!("P2: VaultHasher::id")
+    pub fn id(&self, term: &EncodedTerm) -> VaultId {
+        let mut plain = Vec::new();
+        write_term(&mut plain, term);
+        self.id_of_plain(&plain)
+    }
+
+    #[expect(clippy::expect_used)]
+    fn mac(&self, plain: &[u8]) -> Hmac<Sha256> {
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.k_id[..])
+            .expect("HMAC accepts any key length");
+        mac.update(TERM_DOMAIN);
+        mac.update(plain);
+        mac
+    }
+
+    fn id_of_plain(&self, plain: &[u8]) -> VaultId {
+        let full = self.mac(plain).finalize().into_bytes();
+        let mut id = [0; 16];
+        id.copy_from_slice(&full[..16]);
+        VaultId(id)
+    }
+
+    /// Constant-time check of a key against the plain term bytes.
+    fn verify(&self, key: &VaultId, plain: &[u8]) -> bool {
+        self.mac(plain).verify_truncated_left(&key.0).is_ok()
     }
 }
 
@@ -67,20 +167,76 @@ pub struct VaultRecord {
 
 /// Builds the `vault_terms` key and (unsealed) value of a term.
 pub fn encode_record(
-    _hasher: &VaultHasher,
-    _term: TermRef<'_>,
-    _encoded: &EncodedTerm,
+    hasher: &VaultHasher,
+    term: TermRef<'_>,
+    encoded: &EncodedTerm,
 ) -> (VaultId, Vec<u8>) {
-    todo!("P2: encode_record")
+    let mut plain = Vec::new();
+    write_term(&mut plain, encoded);
+    let vid = hasher.id_of_plain(&plain);
+    let mut strings: Vec<(StrHash, String)> = Vec::new();
+    insert_term(term, encoded, &mut |h, s| strings.push((*h, s.to_owned())));
+    let mut rec = vec![RECORD_VERSION];
+    write_varint(&mut rec, plain.len() as u64);
+    rec.extend_from_slice(&plain);
+    write_varint(&mut rec, strings.len() as u64);
+    for (_, s) in &strings {
+        write_varint(&mut rec, s.len() as u64);
+        rec.extend_from_slice(s.as_bytes());
+    }
+    rec.resize(rec.len().div_ceil(RECORD_BLOCK).max(1) * RECORD_BLOCK, 0);
+    (vid, rec)
 }
 
 /// Decodes a record, re-verifying padding, every string hash and the key.
 pub fn decode_record(
-    _hasher: &VaultHasher,
-    _key: &VaultId,
-    _record: &[u8],
+    hasher: &VaultHasher,
+    key: &VaultId,
+    record: &[u8],
 ) -> Result<VaultRecord, StorageError> {
-    todo!("P2: decode_record")
+    if record.is_empty() || !record.len().is_multiple_of(RECORD_BLOCK) {
+        return Err(corrupt("length is not a positive multiple of 32"));
+    }
+    let mut buf = record;
+    if read_bytes(&mut buf, 1)?[0] != RECORD_VERSION {
+        return Err(corrupt("unknown record version"));
+    }
+    let plain_len = read_varint(&mut buf)?;
+    let plain = read_bytes(&mut buf, plain_len)?;
+    if !hasher.verify(key, plain) {
+        return Err(corrupt("term does not match its key"));
+    }
+    let mut reader = plain;
+    let term = reader.read_term()?;
+    if !reader.is_empty() {
+        return Err(corrupt("trailing bytes after term"));
+    }
+    let n = read_varint(&mut buf)?;
+    // every string takes at least one byte: bounds the allocation
+    if n > buf.len() as u64 {
+        return Err(corrupt("string count exceeds record"));
+    }
+    let mut strings = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        let len = read_varint(&mut buf)?;
+        let bytes = read_bytes(&mut buf, len)?;
+        let s = std::str::from_utf8(bytes).map_err(|_| corrupt("string is not UTF-8"))?;
+        // the term bytes embed the 16-byte StrHash of every string they
+        // reference: a string whose hash is not referenced is corrupted
+        let hash = StrHash::new(s);
+        if !plain.windows(16).any(|w| w == hash.to_be_bytes()) {
+            return Err(corrupt("string hash is not referenced by the term"));
+        }
+        strings.push((hash, s.to_owned()));
+    }
+    let content_len = record.len() - buf.len();
+    if record.len() != content_len.div_ceil(RECORD_BLOCK).max(1) * RECORD_BLOCK {
+        return Err(corrupt("padding is not minimal"));
+    }
+    if buf.iter().any(|b| *b != 0) {
+        return Err(corrupt("non-zero padding"));
+    }
+    Ok(VaultRecord { term, strings })
 }
 
 #[cfg(test)]
@@ -108,6 +264,7 @@ mod tests {
     /// Every EncodedTerm variant reachable from a Term (small and big forms).
     fn all_terms() -> Vec<Term> {
         let big = "a string clearly longer than sixteen bytes";
+        #[cfg_attr(not(feature = "rdf-12"), expect(unused_mut))]
         let mut t = vec![
             nn("http://example.com/s"),
             nn("http://example.com/a/very/long/iri/that/is/not/small"),
@@ -253,6 +410,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::many_single_char_names)]
     fn policy_canonical_bytes_order_independent() {
         let a = VaultPolicy {
             graphs: set(&["g1", "g2", "g3"]),
