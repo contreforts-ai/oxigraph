@@ -132,20 +132,18 @@ impl Db {
         Ok(self.0.compact(column_family)?)
     }
 
+    #[cfg(all(test, feature = "vault"))]
     pub fn new_sst_file(&self) -> Result<SstFileWriter, StorageError> {
         Ok(SstFileWriter(self.0.new_sst_file()?))
     }
 
-    /// RED scaffolding (P1 (#19)): not implemented yet.
-    #[expect(clippy::unused_self, reason = "RED scaffolding")]
-    #[cfg_attr(not(test), expect(dead_code, reason = "RED scaffolding"))]
+    /// Creates a writer for a sorted file meant for `column_family`. On a vault
+    /// database the file of a sealed column family seals its values.
     pub fn new_sst_file_for(
         &self,
-        _column_family: &ColumnFamily,
+        column_family: &ColumnFamily,
     ) -> Result<SstFileWriter, StorageError> {
-        Err(StorageError::Other(
-            "new_sst_file_for is not implemented".into(),
-        ))
+        Ok(SstFileWriter(self.0.new_sst_file_for(column_family)?))
     }
 
     pub fn insert_stt_files(

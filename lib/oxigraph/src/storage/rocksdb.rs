@@ -53,13 +53,10 @@ const DEFAULT_CF: &str = "default";
 // given. The first two are sealed by oxnative, the others are plain: their
 // confidentiality comes from keyed ids in the keys.
 #[cfg(feature = "vault")]
-#[cfg_attr(not(test), expect(dead_code, reason = "RED scaffolding, P1 (#19)"))]
 const VAULT_TERMS_CF: &str = "vault_terms";
 #[cfg(feature = "vault")]
-#[cfg_attr(not(test), expect(dead_code, reason = "RED scaffolding, P1 (#19)"))]
 const VAULT_META_CF: &str = "vault_meta";
 #[cfg(feature = "vault")]
-#[cfg_attr(not(test), expect(dead_code, reason = "RED scaffolding, P1 (#19)"))]
 const VAULT_PLAIN_CFS: [&str; 10] = [
     "vault_graphs",
     "vault_spog",
@@ -126,10 +123,11 @@ impl RocksDbStorage {
         Self::setup(Db::open_read_only(path, Self::column_families())?)
     }
 
-    /// RED scaffolding (P1 (#19)): opens through the vault entry point, but
-    /// does not yet declare the vault column families.
+    /// Opens (or creates) a store with the vault column families declared:
+    /// `vault_terms` and `vault_meta` sealed by oxnative, the others plain.
+    /// Plain quads keep going to the plain column families.
     #[cfg(feature = "vault")]
-    #[cfg_attr(not(test), expect(dead_code, reason = "RED scaffolding, P1 (#19)"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the vault phases"))]
     pub fn open_with_vault(
         path: &Path,
         options: RocksDbStorageOptions,
@@ -137,27 +135,44 @@ impl RocksDbStorage {
     ) -> Result<Self, StorageError> {
         Self::setup(Db::open_read_write_with_vault(
             path,
-            Self::column_families(),
+            Self::column_families_with_vault(),
             options.into(),
             VaultOptions {
                 key,
-                vault_column_families: Vec::new(),
+                vault_column_families: vec![VAULT_TERMS_CF, VAULT_META_CF],
             },
         )?)
     }
 
-    /// RED scaffolding (P1 (#19)), see [`Self::open_with_vault`].
+    /// Read-only counterpart of [`Self::open_with_vault`].
     #[cfg(feature = "vault")]
-    #[cfg_attr(not(test), expect(dead_code, reason = "RED scaffolding, P1 (#19)"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the vault phases"))]
     pub fn open_read_only_with_vault(path: &Path, key: VaultKey) -> Result<Self, StorageError> {
         Self::setup(Db::open_read_only_with_vault(
             path,
-            Self::column_families(),
+            Self::column_families_with_vault(),
             VaultOptions {
                 key,
-                vault_column_families: Vec::new(),
+                vault_column_families: vec![VAULT_TERMS_CF, VAULT_META_CF],
             },
         )?)
+    }
+
+    #[cfg(feature = "vault")]
+    fn column_families_with_vault() -> Vec<ColumnFamilyDefinition> {
+        let mut column_families = Self::column_families();
+        column_families.extend(
+            [VAULT_TERMS_CF, VAULT_META_CF]
+                .into_iter()
+                .chain(VAULT_PLAIN_CFS)
+                .map(|name| ColumnFamilyDefinition {
+                    name,
+                    use_iter: true,
+                    min_prefix_size: 0,
+                    unordered_writes: false,
+                }),
+        );
+        column_families
     }
 
     fn column_families() -> Vec<ColumnFamilyDefinition> {
@@ -272,7 +287,7 @@ impl RocksDbStorage {
                 .map(|g| encode_term(&g))
                 .collect::<Vec<_>>();
             graph_names.sort_unstable();
-            let mut stt_file = self.db.new_sst_file()?;
+            let mut stt_file = self.db.new_sst_file_for(&self.graphs_cf)?;
             for k in graph_names {
                 stt_file.insert_empty(&k)?;
             }
@@ -448,6 +463,7 @@ impl RocksDbStorage {
         self.db.compact(&self.dspo_cf)?;
         self.db.compact(&self.dpos_cf)?;
         self.db.compact(&self.dosp_cf)?;
+        self.db.compact(&self.graphs_cf)?;
         self.db.compact(&self.id2str_cf)
     }
 
@@ -991,6 +1007,147 @@ impl StrLookup for RocksDbStorageReader<'_> {
     }
 }
 
+/// Where the keys of a write end up: both kinds of transaction share the
+/// insert/remove logic through it.
+trait KeySink {
+    fn insert_key(&mut self, column_family: &ColumnFamily, key: &[u8]);
+    fn remove_key(&mut self, column_family: &ColumnFamily, key: &[u8]);
+}
+
+impl KeySink for Transaction {
+    fn insert_key(&mut self, column_family: &ColumnFamily, key: &[u8]) {
+        self.insert_empty(column_family, key)
+    }
+
+    fn remove_key(&mut self, column_family: &ColumnFamily, key: &[u8]) {
+        self.remove(column_family, key)
+    }
+}
+
+impl KeySink for ReadableTransaction<'_> {
+    fn insert_key(&mut self, column_family: &ColumnFamily, key: &[u8]) {
+        self.insert_empty(column_family, key)
+    }
+
+    fn remove_key(&mut self, column_family: &ColumnFamily, key: &[u8]) {
+        self.remove(column_family, key)
+    }
+}
+
+/// A set of quad indexes: today only the plain one.
+struct IndexSet<'a> {
+    storage: &'a RocksDbStorage,
+}
+
+impl<'a> IndexSet<'a> {
+    fn new(storage: &'a RocksDbStorage) -> Self {
+        Self { storage }
+    }
+
+    fn insert_quad(&self, sink: &mut impl KeySink, buffer: &mut Vec<u8>, quad: &EncodedQuad) {
+        let storage = self.storage;
+        buffer.clear();
+        if quad.graph_name.is_default_graph() {
+            write_spo_quad(buffer, quad);
+            sink.insert_key(&storage.dspo_cf, buffer);
+
+            buffer.clear();
+            write_pos_quad(buffer, quad);
+            sink.insert_key(&storage.dpos_cf, buffer);
+
+            buffer.clear();
+            write_osp_quad(buffer, quad);
+            sink.insert_key(&storage.dosp_cf, buffer);
+        } else {
+            write_spog_quad(buffer, quad);
+            sink.insert_key(&storage.spog_cf, buffer);
+
+            buffer.clear();
+            write_posg_quad(buffer, quad);
+            sink.insert_key(&storage.posg_cf, buffer);
+
+            buffer.clear();
+            write_ospg_quad(buffer, quad);
+            sink.insert_key(&storage.ospg_cf, buffer);
+
+            buffer.clear();
+            write_gspo_quad(buffer, quad);
+            sink.insert_key(&storage.gspo_cf, buffer);
+
+            buffer.clear();
+            write_gpos_quad(buffer, quad);
+            sink.insert_key(&storage.gpos_cf, buffer);
+
+            buffer.clear();
+            write_gosp_quad(buffer, quad);
+            sink.insert_key(&storage.gosp_cf, buffer);
+        }
+    }
+
+    fn remove_quad(&self, sink: &mut impl KeySink, buffer: &mut Vec<u8>, quad: &EncodedQuad) {
+        let storage = self.storage;
+        buffer.clear();
+        if quad.graph_name.is_default_graph() {
+            write_spo_quad(buffer, quad);
+            sink.remove_key(&storage.dspo_cf, buffer);
+
+            buffer.clear();
+            write_pos_quad(buffer, quad);
+            sink.remove_key(&storage.dpos_cf, buffer);
+
+            buffer.clear();
+            write_osp_quad(buffer, quad);
+            sink.remove_key(&storage.dosp_cf, buffer);
+        } else {
+            write_spog_quad(buffer, quad);
+            sink.remove_key(&storage.spog_cf, buffer);
+
+            buffer.clear();
+            write_posg_quad(buffer, quad);
+            sink.remove_key(&storage.posg_cf, buffer);
+
+            buffer.clear();
+            write_ospg_quad(buffer, quad);
+            sink.remove_key(&storage.ospg_cf, buffer);
+
+            buffer.clear();
+            write_gspo_quad(buffer, quad);
+            sink.remove_key(&storage.gspo_cf, buffer);
+
+            buffer.clear();
+            write_gpos_quad(buffer, quad);
+            sink.remove_key(&storage.gpos_cf, buffer);
+
+            buffer.clear();
+            write_gosp_quad(buffer, quad);
+            sink.remove_key(&storage.gosp_cf, buffer);
+        }
+    }
+
+    fn clear_default_graph(&self, transaction: &mut Transaction) {
+        for cf in [
+            &self.storage.dspo_cf,
+            &self.storage.dpos_cf,
+            &self.storage.dosp_cf,
+        ] {
+            transaction.remove_range(cf, &[], &[u8::MAX]);
+        }
+    }
+
+    fn clear_all_named_graphs(&self, transaction: &mut Transaction) {
+        for cf in [
+            &self.storage.gspo_cf,
+            &self.storage.gpos_cf,
+            &self.storage.gosp_cf,
+            &self.storage.spog_cf,
+            &self.storage.posg_cf,
+            &self.storage.ospg_cf,
+        ] {
+            transaction.remove_range(cf, &[], &[u8::MAX]);
+        }
+    }
+}
+
 #[must_use]
 pub struct RocksDbStorageTransaction<'a> {
     buffer: Vec<u8>,
@@ -1001,59 +1158,11 @@ pub struct RocksDbStorageTransaction<'a> {
 impl RocksDbStorageTransaction<'_> {
     pub fn insert(&mut self, quad: QuadRef<'_>) {
         let encoded = quad.into();
-        self.buffer.clear();
-        if quad.graph_name.is_default_graph() {
-            write_spo_quad(&mut self.buffer, &encoded);
-            self.transaction
-                .insert_empty(&self.storage.dspo_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_pos_quad(&mut self.buffer, &encoded);
-            self.transaction
-                .insert_empty(&self.storage.dpos_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_osp_quad(&mut self.buffer, &encoded);
-            self.transaction
-                .insert_empty(&self.storage.dosp_cf, &self.buffer);
-
-            self.insert_term(quad.subject.into(), &encoded.subject);
-            self.insert_term(quad.predicate.into(), &encoded.predicate);
-            self.insert_term(quad.object, &encoded.object);
-        } else {
-            write_spog_quad(&mut self.buffer, &encoded);
-            self.transaction
-                .insert_empty(&self.storage.spog_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_posg_quad(&mut self.buffer, &encoded);
-            self.transaction
-                .insert_empty(&self.storage.posg_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_ospg_quad(&mut self.buffer, &encoded);
-            self.transaction
-                .insert_empty(&self.storage.ospg_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_gspo_quad(&mut self.buffer, &encoded);
-            self.transaction
-                .insert_empty(&self.storage.gspo_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_gpos_quad(&mut self.buffer, &encoded);
-            self.transaction
-                .insert_empty(&self.storage.gpos_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_gosp_quad(&mut self.buffer, &encoded);
-            self.transaction
-                .insert_empty(&self.storage.gosp_cf, &self.buffer);
-
-            self.insert_term(quad.subject.into(), &encoded.subject);
-            self.insert_term(quad.predicate.into(), &encoded.predicate);
-            self.insert_term(quad.object, &encoded.object);
-
+        IndexSet::new(self.storage).insert_quad(&mut self.transaction, &mut self.buffer, &encoded);
+        self.insert_term(quad.subject.into(), &encoded.subject);
+        self.insert_term(quad.predicate.into(), &encoded.predicate);
+        self.insert_term(quad.object, &encoded.object);
+        if !quad.graph_name.is_default_graph() {
             self.buffer.clear();
             write_term(&mut self.buffer, &encoded.graph_name);
             self.transaction
@@ -1097,66 +1206,15 @@ impl RocksDbStorageTransaction<'_> {
     }
 
     fn remove_encoded(&mut self, quad: &EncodedQuad) {
-        self.buffer.clear();
-        if quad.graph_name.is_default_graph() {
-            write_spo_quad(&mut self.buffer, quad);
-            self.transaction.remove(&self.storage.dspo_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_pos_quad(&mut self.buffer, quad);
-            self.transaction.remove(&self.storage.dpos_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_osp_quad(&mut self.buffer, quad);
-            self.transaction.remove(&self.storage.dosp_cf, &self.buffer);
-        } else {
-            write_spog_quad(&mut self.buffer, quad);
-            self.transaction.remove(&self.storage.spog_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_posg_quad(&mut self.buffer, quad);
-            self.transaction.remove(&self.storage.posg_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_ospg_quad(&mut self.buffer, quad);
-            self.transaction.remove(&self.storage.ospg_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_gspo_quad(&mut self.buffer, quad);
-            self.transaction.remove(&self.storage.gspo_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_gpos_quad(&mut self.buffer, quad);
-            self.transaction.remove(&self.storage.gpos_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_gosp_quad(&mut self.buffer, quad);
-            self.transaction.remove(&self.storage.gosp_cf, &self.buffer);
-        }
+        IndexSet::new(self.storage).remove_quad(&mut self.transaction, &mut self.buffer, quad);
     }
 
     pub fn clear_default_graph(&mut self) {
-        self.transaction
-            .remove_range(&self.storage.dspo_cf, &[], &[u8::MAX]);
-        self.transaction
-            .remove_range(&self.storage.dpos_cf, &[], &[u8::MAX]);
-        self.transaction
-            .remove_range(&self.storage.dosp_cf, &[], &[u8::MAX]);
+        IndexSet::new(self.storage).clear_default_graph(&mut self.transaction);
     }
 
     pub fn clear_all_named_graphs(&mut self) {
-        self.transaction
-            .remove_range(&self.storage.gspo_cf, &[], &[u8::MAX]);
-        self.transaction
-            .remove_range(&self.storage.gpos_cf, &[], &[u8::MAX]);
-        self.transaction
-            .remove_range(&self.storage.gosp_cf, &[], &[u8::MAX]);
-        self.transaction
-            .remove_range(&self.storage.spog_cf, &[], &[u8::MAX]);
-        self.transaction
-            .remove_range(&self.storage.posg_cf, &[], &[u8::MAX]);
-        self.transaction
-            .remove_range(&self.storage.ospg_cf, &[], &[u8::MAX]);
+        IndexSet::new(self.storage).clear_all_named_graphs(&mut self.transaction);
     }
 
     pub fn clear_all_graphs(&mut self) {
@@ -1198,64 +1256,16 @@ impl RocksDbStorageReadableTransaction<'_> {
 
     pub fn insert(&mut self, quad: QuadRef<'_>) {
         let encoded = quad.into();
-        self.buffer.clear();
-        if quad.graph_name.is_default_graph() {
-            write_spo_quad(&mut self.buffer, &encoded);
-            self.transaction
-                .insert_empty(&self.storage.dspo_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_pos_quad(&mut self.buffer, &encoded);
-            self.transaction
-                .insert_empty(&self.storage.dpos_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_osp_quad(&mut self.buffer, &encoded);
-            self.transaction
-                .insert_empty(&self.storage.dosp_cf, &self.buffer);
-
-            self.insert_term(quad.subject.into(), &encoded.subject);
-            self.insert_term(quad.predicate.into(), &encoded.predicate);
-            self.insert_term(quad.object, &encoded.object)
-        } else {
-            write_spog_quad(&mut self.buffer, &encoded);
-            self.transaction
-                .insert_empty(&self.storage.spog_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_posg_quad(&mut self.buffer, &encoded);
-            self.transaction
-                .insert_empty(&self.storage.posg_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_ospg_quad(&mut self.buffer, &encoded);
-            self.transaction
-                .insert_empty(&self.storage.ospg_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_gspo_quad(&mut self.buffer, &encoded);
-            self.transaction
-                .insert_empty(&self.storage.gspo_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_gpos_quad(&mut self.buffer, &encoded);
-            self.transaction
-                .insert_empty(&self.storage.gpos_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_gosp_quad(&mut self.buffer, &encoded);
-            self.transaction
-                .insert_empty(&self.storage.gosp_cf, &self.buffer);
-
-            self.insert_term(quad.subject.into(), &encoded.subject);
-            self.insert_term(quad.predicate.into(), &encoded.predicate);
-            self.insert_term(quad.object, &encoded.object);
-
+        IndexSet::new(self.storage).insert_quad(&mut self.transaction, &mut self.buffer, &encoded);
+        self.insert_term(quad.subject.into(), &encoded.subject);
+        self.insert_term(quad.predicate.into(), &encoded.predicate);
+        self.insert_term(quad.object, &encoded.object);
+        if !quad.graph_name.is_default_graph() {
             self.buffer.clear();
             write_term(&mut self.buffer, &encoded.graph_name);
             self.transaction
                 .insert_empty(&self.storage.graphs_cf, &self.buffer);
-            self.insert_graph_name(quad.graph_name, &encoded.graph_name)
+            self.insert_graph_name(quad.graph_name, &encoded.graph_name);
         }
     }
 
@@ -1294,42 +1304,7 @@ impl RocksDbStorageReadableTransaction<'_> {
     }
 
     fn remove_encoded(&mut self, quad: &EncodedQuad) {
-        self.buffer.clear();
-        if quad.graph_name.is_default_graph() {
-            write_spo_quad(&mut self.buffer, quad);
-            self.transaction.remove(&self.storage.dspo_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_pos_quad(&mut self.buffer, quad);
-            self.transaction.remove(&self.storage.dpos_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_osp_quad(&mut self.buffer, quad);
-            self.transaction.remove(&self.storage.dosp_cf, &self.buffer);
-        } else {
-            write_spog_quad(&mut self.buffer, quad);
-            self.transaction.remove(&self.storage.spog_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_posg_quad(&mut self.buffer, quad);
-            self.transaction.remove(&self.storage.posg_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_ospg_quad(&mut self.buffer, quad);
-            self.transaction.remove(&self.storage.ospg_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_gspo_quad(&mut self.buffer, quad);
-            self.transaction.remove(&self.storage.gspo_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_gpos_quad(&mut self.buffer, quad);
-            self.transaction.remove(&self.storage.gpos_cf, &self.buffer);
-
-            self.buffer.clear();
-            write_gosp_quad(&mut self.buffer, quad);
-            self.transaction.remove(&self.storage.gosp_cf, &self.buffer);
-        }
+        IndexSet::new(self.storage).remove_quad(&mut self.transaction, &mut self.buffer, quad);
     }
 
     pub fn clear_graph(&mut self, graph_name: GraphNameRef<'_>) -> Result<(), StorageError> {
@@ -1625,7 +1600,7 @@ impl<'a> FileBulkLoader<'a> {
                 .map(|(k, v)| (k.to_be_bytes(), v))
                 .collect::<Vec<_>>();
             id2str.sort_unstable();
-            let mut id2str_sst = self.storage.db.new_sst_file()?;
+            let mut id2str_sst = self.storage.db.new_sst_file_for(&self.storage.id2str_cf)?;
             for (k, v) in id2str {
                 id2str_sst.insert(&k, v.as_bytes())?;
             }
@@ -1637,6 +1612,7 @@ impl<'a> FileBulkLoader<'a> {
             sst_files.push((
                 self.storage.dspo_cf.clone(),
                 self.build_sst_for_keys(
+                    &self.storage.dspo_cf,
                     self.triples.iter().map(|quad| {
                         encode_term_triple(&quad.subject, &quad.predicate, &quad.object)
                     }),
@@ -1645,6 +1621,7 @@ impl<'a> FileBulkLoader<'a> {
             sst_files.push((
                 self.storage.dpos_cf.clone(),
                 self.build_sst_for_keys(
+                    &self.storage.dpos_cf,
                     self.triples.iter().map(|quad| {
                         encode_term_triple(&quad.predicate, &quad.object, &quad.subject)
                     }),
@@ -1653,6 +1630,7 @@ impl<'a> FileBulkLoader<'a> {
             sst_files.push((
                 self.storage.dosp_cf.clone(),
                 self.build_sst_for_keys(
+                    &self.storage.dosp_cf,
                     self.triples.iter().map(|quad| {
                         encode_term_triple(&quad.object, &quad.subject, &quad.predicate)
                     }),
@@ -1665,76 +1643,97 @@ impl<'a> FileBulkLoader<'a> {
             self.fail_if_cancelled()?;
             sst_files.push((
                 self.storage.graphs_cf.clone(),
-                self.build_sst_for_keys(self.graphs.iter().map(encode_term))?,
+                self.build_sst_for_keys(
+                    &self.storage.graphs_cf,
+                    self.graphs.iter().map(encode_term),
+                )?,
             ));
             self.graphs.clear();
 
             sst_files.push((
                 self.storage.gspo_cf.clone(),
-                self.build_sst_for_keys(self.quads.iter().map(|quad| {
-                    encode_term_quad(
-                        &quad.graph_name,
-                        &quad.subject,
-                        &quad.predicate,
-                        &quad.object,
-                    )
-                }))?,
+                self.build_sst_for_keys(
+                    &self.storage.gspo_cf,
+                    self.quads.iter().map(|quad| {
+                        encode_term_quad(
+                            &quad.graph_name,
+                            &quad.subject,
+                            &quad.predicate,
+                            &quad.object,
+                        )
+                    }),
+                )?,
             ));
             sst_files.push((
                 self.storage.gpos_cf.clone(),
-                self.build_sst_for_keys(self.quads.iter().map(|quad| {
-                    encode_term_quad(
-                        &quad.graph_name,
-                        &quad.predicate,
-                        &quad.object,
-                        &quad.subject,
-                    )
-                }))?,
+                self.build_sst_for_keys(
+                    &self.storage.gpos_cf,
+                    self.quads.iter().map(|quad| {
+                        encode_term_quad(
+                            &quad.graph_name,
+                            &quad.predicate,
+                            &quad.object,
+                            &quad.subject,
+                        )
+                    }),
+                )?,
             ));
             sst_files.push((
                 self.storage.gosp_cf.clone(),
-                self.build_sst_for_keys(self.quads.iter().map(|quad| {
-                    encode_term_quad(
-                        &quad.graph_name,
-                        &quad.object,
-                        &quad.subject,
-                        &quad.predicate,
-                    )
-                }))?,
+                self.build_sst_for_keys(
+                    &self.storage.gosp_cf,
+                    self.quads.iter().map(|quad| {
+                        encode_term_quad(
+                            &quad.graph_name,
+                            &quad.object,
+                            &quad.subject,
+                            &quad.predicate,
+                        )
+                    }),
+                )?,
             ));
             self.fail_if_cancelled()?;
             sst_files.push((
                 self.storage.spog_cf.clone(),
-                self.build_sst_for_keys(self.quads.iter().map(|quad| {
-                    encode_term_quad(
-                        &quad.subject,
-                        &quad.predicate,
-                        &quad.object,
-                        &quad.graph_name,
-                    )
-                }))?,
+                self.build_sst_for_keys(
+                    &self.storage.spog_cf,
+                    self.quads.iter().map(|quad| {
+                        encode_term_quad(
+                            &quad.subject,
+                            &quad.predicate,
+                            &quad.object,
+                            &quad.graph_name,
+                        )
+                    }),
+                )?,
             ));
             sst_files.push((
                 self.storage.posg_cf.clone(),
-                self.build_sst_for_keys(self.quads.iter().map(|quad| {
-                    encode_term_quad(
-                        &quad.predicate,
-                        &quad.object,
-                        &quad.subject,
-                        &quad.graph_name,
-                    )
-                }))?,
+                self.build_sst_for_keys(
+                    &self.storage.posg_cf,
+                    self.quads.iter().map(|quad| {
+                        encode_term_quad(
+                            &quad.predicate,
+                            &quad.object,
+                            &quad.subject,
+                            &quad.graph_name,
+                        )
+                    }),
+                )?,
             ));
             sst_files.push((
                 self.storage.ospg_cf.clone(),
-                self.build_sst_for_keys(self.quads.iter().map(|quad| {
-                    encode_term_quad(
-                        &quad.object,
-                        &quad.subject,
-                        &quad.predicate,
-                        &quad.graph_name,
-                    )
-                }))?,
+                self.build_sst_for_keys(
+                    &self.storage.ospg_cf,
+                    self.quads.iter().map(|quad| {
+                        encode_term_quad(
+                            &quad.object,
+                            &quad.subject,
+                            &quad.predicate,
+                            &quad.graph_name,
+                        )
+                    }),
+                )?,
             ));
             self.quads.clear();
         }
@@ -1749,11 +1748,12 @@ impl<'a> FileBulkLoader<'a> {
 
     fn build_sst_for_keys(
         &self,
+        column_family: &ColumnFamily,
         values: impl Iterator<Item = Vec<u8>>,
     ) -> Result<PathBuf, StorageError> {
         let mut values = values.collect::<Vec<_>>();
         values.sort_unstable();
-        let mut sst = self.storage.db.new_sst_file()?;
+        let mut sst = self.storage.db.new_sst_file_for(column_family)?;
         for value in values {
             sst.insert_empty(&value)?;
         }

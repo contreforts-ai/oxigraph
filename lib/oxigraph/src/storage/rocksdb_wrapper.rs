@@ -625,14 +625,12 @@ impl Db {
         }
     }
 
-    /// RED scaffolding (P1 (#19)): not implemented yet.
+    /// Same as [`Self::new_sst_file`]: RocksDB has no sealed column families.
     pub fn new_sst_file_for(
         &self,
         _column_family: &ColumnFamily,
     ) -> Result<SstFileWriter, StorageError> {
-        Err(StorageError::Other(
-            "new_sst_file_for is not implemented".into(),
-        ))
+        self.new_sst_file()
     }
 
     pub fn insert_stt_files(
