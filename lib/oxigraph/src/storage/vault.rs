@@ -8,7 +8,7 @@
 
 use crate::model::{GraphNameRef, TermRef};
 use crate::storage::binary_encoder::{TermReader, write_term};
-use crate::storage::numeric_encoder::{EncodedTerm, StrHash, insert_term};
+use crate::storage::numeric_encoder::{Decoder, EncodedTerm, StrHash, StrLookup, insert_term};
 use crate::storage::{CorruptionError, StorageError};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
@@ -188,6 +188,36 @@ pub fn encode_record(
     (vid, rec)
 }
 
+/// The strings must be exactly those `insert_term` emits for the term, in
+/// order: the HMAC only covers the plain bytes, so this binds the strings.
+fn check_strings(term: &EncodedTerm, strings: &[(StrHash, String)]) -> Result<(), StorageError> {
+    struct Lookup<'a>(&'a [(StrHash, String)]);
+    impl StrLookup for Lookup<'_> {
+        fn get_str(&self, key: &StrHash) -> Result<Option<String>, StorageError> {
+            Ok(self
+                .0
+                .iter()
+                .find(|(h, _)| h == key)
+                .map(|(_, s)| s.clone()))
+        }
+    }
+    let decoded = Lookup(strings)
+        .decode_term(term)
+        .map_err(|_| corrupt("term strings are missing"))?;
+    let reencoded = EncodedTerm::from(decoded.as_ref());
+    if &reencoded != term {
+        return Err(corrupt("term is not canonical"));
+    }
+    let mut expected = Vec::with_capacity(strings.len());
+    insert_term(decoded.as_ref(), &reencoded, &mut |h, s| {
+        expected.push((*h, s.to_owned()));
+    });
+    if expected != strings {
+        return Err(corrupt("strings do not match the term"));
+    }
+    Ok(())
+}
+
 /// Decodes a record, re-verifying padding, every string hash and the key.
 pub fn decode_record(
     hasher: &VaultHasher,
@@ -213,22 +243,18 @@ pub fn decode_record(
     }
     let n = read_varint(&mut buf)?;
     // every string takes at least one byte: bounds the allocation
-    if n > buf.len() as u64 {
-        return Err(corrupt("string count exceeds record"));
-    }
-    let mut strings = Vec::with_capacity(n as usize);
+    let n = usize::try_from(n)
+        .ok()
+        .filter(|n| *n <= buf.len())
+        .ok_or_else(|| corrupt("string count exceeds record"))?;
+    let mut strings = Vec::with_capacity(n);
     for _ in 0..n {
         let len = read_varint(&mut buf)?;
         let bytes = read_bytes(&mut buf, len)?;
         let s = std::str::from_utf8(bytes).map_err(|_| corrupt("string is not UTF-8"))?;
-        // the term bytes embed the 16-byte StrHash of every string they
-        // reference: a string whose hash is not referenced is corrupted
-        let hash = StrHash::new(s);
-        if !plain.windows(16).any(|w| w == hash.to_be_bytes()) {
-            return Err(corrupt("string hash is not referenced by the term"));
-        }
-        strings.push((hash, s.to_owned()));
+        strings.push((StrHash::new(s), s.to_owned()));
     }
+    check_strings(&term, &strings)?;
     let content_len = record.len() - buf.len();
     if record.len() != content_len.div_ceil(RECORD_BLOCK).max(1) * RECORD_BLOCK {
         return Err(corrupt("padding is not minimal"));
@@ -713,9 +739,128 @@ mod tests {
             graph_prefixes: set(&["pre/"]),
             ..VaultPolicy::default()
         };
-        let v = |s: &str| p.is_vaulted(GraphNameRef::NamedNode(NamedNode::new_unchecked(s).as_ref()));
+        let v = |s: &str| {
+            p.is_vaulted(GraphNameRef::NamedNode(
+                NamedNode::new_unchecked(s).as_ref(),
+            ))
+        };
         assert!(!v("http://e/pre/x"), "prefix in the middle must not match");
         assert!(!v("http://e/pre/"), "prefix at the end must not match");
         assert!(v("pre/x"));
+    }
+
+    /// Builds a record with a valid key for raw plain bytes and raw bytes after them.
+    fn forge_raw(h: &VaultHasher, plain_bytes: &[u8], rest: &[u8]) -> (VaultId, Vec<u8>) {
+        let mut rec = vec![1];
+        write_varint(&mut rec, plain_bytes.len() as u64);
+        rec.extend_from_slice(plain_bytes);
+        rec.extend_from_slice(rest);
+        rec.resize(rec.len().div_ceil(32).max(1) * 32, 0);
+        (h.id_of_plain(plain_bytes), rec)
+    }
+
+    #[test]
+    fn record_rejects_trailing_bytes_after_term() {
+        let h = VaultHasher::new(K1);
+        let mut p = plain(&EncodedTerm::from(nn("http://e/s").as_ref()));
+        let mut rest = vec![1, 10];
+        rest.extend_from_slice(b"http://e/s");
+        let (vid, rec) = forge_raw(&h, &p, &rest);
+        assert!(
+            decode_record(&h, &vid, &rec).is_ok(),
+            "forge_raw is faithful"
+        );
+        p.push(0);
+        let (vid, rec) = forge_raw(&h, &p, &rest);
+        assert!(decode_record(&h, &vid, &rec).is_err());
+    }
+
+    #[test]
+    fn record_rejects_oversized_string_count() {
+        let h = VaultHasher::new(K1);
+        let p = plain(&EncodedTerm::from(nn("http://e/s").as_ref()));
+        for n in [1_u64 << 40, u64::MAX, 40] {
+            let mut rest = Vec::new();
+            write_varint(&mut rest, n);
+            let (vid, rec) = forge_raw(&h, &p, &rest);
+            assert!(decode_record(&h, &vid, &rec).is_err(), "n = {n}");
+        }
+    }
+
+    #[test]
+    fn varint_hardening() {
+        let read = |mut b: &[u8]| read_varint(&mut b);
+        for v in [0, 1, 127, 128, 300, u64::from(u32::MAX), u64::MAX] {
+            let mut b = Vec::new();
+            write_varint(&mut b, v);
+            assert_eq!(read(&b).unwrap(), v);
+        }
+        assert!(read(&[0x80, 0x00]).is_err(), "non canonical zero");
+        assert!(read(&[0x81, 0x00]).is_err(), "non canonical padding");
+        assert!(read(&[0xff; 9]).is_err(), "truncated");
+        let mut over = vec![0xff; 9];
+        over.push(0x02);
+        assert!(read(&over).is_err(), "overflow past 64 bits");
+        let mut long = vec![0xff; 10];
+        long.push(0x01);
+        assert!(read(&long).is_err(), "too long");
+        let mut max = vec![0xff; 9];
+        max.push(0x01);
+        assert_eq!(read(&max).unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn policy_prefix_semantics() {
+        let v = |p: &VaultPolicy, s: &str| {
+            p.is_vaulted(GraphNameRef::NamedNode(
+                NamedNode::new_unchecked(s).as_ref(),
+            ))
+        };
+        let pre = VaultPolicy {
+            graph_prefixes: set(&["pre/"]),
+            ..VaultPolicy::default()
+        };
+        assert!(v(&pre, "pre/"), "prefix equal to the IRI matches");
+        assert!(!v(&pre, "pre"));
+        let exact = VaultPolicy {
+            graphs: set(&["pre/"]),
+            ..VaultPolicy::default()
+        };
+        assert!(v(&exact, "pre/"));
+        assert!(!v(&exact, "pre/x"), "exact is not a prefix");
+        // documented: an empty prefix matches every named graph IRI
+        let empty = VaultPolicy {
+            graph_prefixes: set(&[""]),
+            ..VaultPolicy::default()
+        };
+        assert!(v(&empty, ""));
+        assert!(v(&empty, "http://anything"));
+    }
+
+    #[test]
+    fn policy_graphs_prefixes_swap_is_detected() {
+        let a = VaultPolicy {
+            graphs: set(&["x"]),
+            graph_prefixes: set(&["y"]),
+            ..VaultPolicy::default()
+        };
+        let b = VaultPolicy {
+            graphs: set(&["y"]),
+            graph_prefixes: set(&["x"]),
+            ..VaultPolicy::default()
+        };
+        assert_ne!(a.to_canonical_bytes(), b.to_canonical_bytes());
+    }
+
+    #[test]
+    fn policy_canonical_bytes_golden() {
+        let p = VaultPolicy {
+            graphs: set(&["g"]),
+            graph_prefixes: set(&["pp"]),
+            default_graph: true,
+            blank_node_graphs: false,
+        };
+        // version, flags, graphs (count, len, bytes), prefixes (count, len, bytes)
+        assert_eq!(p.to_canonical_bytes(), [1, 1, 1, 1, b'g', 1, 2, b'p', b'p']);
     }
 }
