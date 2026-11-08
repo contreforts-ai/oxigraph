@@ -86,7 +86,7 @@ hmac = ">=0.12,<0.14"
 
 # Pure-Rust storage backend, maintained in its own repository. Pinned by rev:
 # this branch is Oxigraph 0.5.x, and oxnative's main follows the 0.6 API.
-oxnative = { git = "https://github.com/ds-labs-org/oxnative", rev = "2386e23fea42a63d68e2ed8746cec387fdb2ec74" }
+oxnative = { git = "https://github.com/ds-labs-org/oxnative", rev = "b14e6f1e8ab8b41d3311be532f478cafc3210d3c" }
 
 # Internal dependencies
 oxigraph = { version = "=0.5.9", path = "lib/oxigraph", default-features = false }

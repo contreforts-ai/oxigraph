@@ -1912,6 +1912,7 @@ dependencies = [
 [[package]]
 name = "oxnative"
 version = "0.1.0-dev"
+source = "git+https://github.com/ds-labs-org/oxnative?rev=b14e6f1e8ab8b41d3311be532f478cafc3210d3c#b14e6f1e8ab8b41d3311be532f478cafc3210d3c"
 dependencies = [
  "chacha20poly1305",
  "fjall",
