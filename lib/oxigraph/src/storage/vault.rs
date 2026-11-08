@@ -641,4 +641,81 @@ mod tests {
         bad[last_plain] ^= 1;
         assert!(decode_record(&h, &vid, &bad).is_err());
     }
+
+    /// Builds a record with a valid key for arbitrary plain bytes and strings.
+    fn forge(h: &VaultHasher, term: &Term, strings: &[&str]) -> (VaultId, Vec<u8>) {
+        let p = plain(&EncodedTerm::from(term.as_ref()));
+        let mut rec = vec![1];
+        write_varint(&mut rec, p.len() as u64);
+        rec.extend_from_slice(&p);
+        write_varint(&mut rec, strings.len() as u64);
+        for s in strings {
+            write_varint(&mut rec, s.len() as u64);
+            rec.extend_from_slice(s.as_bytes());
+        }
+        rec.resize(rec.len().div_ceil(32).max(1) * 32, 0);
+        (h.id_of_plain(&p), rec)
+    }
+
+    #[test]
+    fn record_rejects_incomplete_or_duplicate_strings() {
+        let h = VaultHasher::new(K1);
+        let value = "a string clearly longer than sixteen bytes";
+        let t: Term = Literal::new_simple_literal(value).into();
+        let (vid, rec) = forge(&h, &t, &[value]);
+        assert!(decode_record(&h, &vid, &rec).is_ok(), "forge is faithful");
+        let (vid, rec) = forge(&h, &t, &[]);
+        assert!(decode_record(&h, &vid, &rec).is_err(), "missing strings");
+        let (vid, rec) = forge(&h, &t, &[value, value]);
+        assert!(decode_record(&h, &vid, &rec).is_err(), "duplicate strings");
+        // a typed literal needs both its value and datatype strings, in order
+        let dt = "http://example.com/a/very/long/datatype/iri";
+        let t: Term = Literal::new_typed_literal(value, NamedNode::new_unchecked(dt)).into();
+        let strings: Vec<String> = insert_strings(&t).into_iter().map(|(_, s)| s).collect();
+        assert_eq!(strings.len(), 2);
+        let refs: Vec<&str> = strings.iter().map(String::as_str).collect();
+        let (vid, rec) = forge(&h, &t, &refs);
+        assert!(decode_record(&h, &vid, &rec).is_ok());
+        let (vid, rec) = forge(&h, &t, &refs[..1]);
+        assert!(decode_record(&h, &vid, &rec).is_err(), "partial strings");
+        let rev = [refs[1], refs[0]];
+        let (vid, rec) = forge(&h, &t, &rev);
+        assert!(decode_record(&h, &vid, &rec).is_err(), "wrong order");
+    }
+
+    #[test]
+    fn policy_canonical_bytes_prefix_content_matters() {
+        let a = VaultPolicy {
+            graph_prefixes: set(&["p1"]),
+            ..VaultPolicy::default()
+        };
+        let b = VaultPolicy {
+            graph_prefixes: set(&["p2"]),
+            ..VaultPolicy::default()
+        };
+        assert_ne!(a.to_canonical_bytes(), b.to_canonical_bytes());
+        let c = VaultPolicy {
+            graphs: set(&["g"]),
+            graph_prefixes: set(&["p1"]),
+            ..VaultPolicy::default()
+        };
+        let d = VaultPolicy {
+            graphs: set(&["g"]),
+            graph_prefixes: set(&["p1", "p2"]),
+            ..VaultPolicy::default()
+        };
+        assert_ne!(c.to_canonical_bytes(), d.to_canonical_bytes());
+    }
+
+    #[test]
+    fn policy_prefix_is_anchored_at_start() {
+        let p = VaultPolicy {
+            graph_prefixes: set(&["pre/"]),
+            ..VaultPolicy::default()
+        };
+        let v = |s: &str| p.is_vaulted(GraphNameRef::NamedNode(NamedNode::new_unchecked(s).as_ref()));
+        assert!(!v("http://e/pre/x"), "prefix in the middle must not match");
+        assert!(!v("http://e/pre/"), "prefix at the end must not match");
+        assert!(v("pre/x"));
+    }
 }
