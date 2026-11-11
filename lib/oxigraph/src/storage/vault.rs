@@ -863,4 +863,127 @@ mod tests {
         // version, flags, graphs (count, len, bytes), prefixes (count, len, bytes)
         assert_eq!(p.to_canonical_bytes(), [1, 1, 1, 1, b'g', 1, 2, b'p', b'p']);
     }
+    // ---- P3: policy decoding and the vault_meta format record ----
+
+    fn full_policy() -> VaultPolicy {
+        VaultPolicy {
+            graphs: set(&["http://a/g1", "http://a/g2"]),
+            graph_prefixes: set(&["http://p/", "urn:x:"]),
+            default_graph: true,
+            blank_node_graphs: true,
+        }
+    }
+
+    #[test]
+    fn policy_from_canonical_bytes_round_trips() {
+        for p in [
+            VaultPolicy::default(),
+            full_policy(),
+            VaultPolicy {
+                default_graph: true,
+                ..VaultPolicy::default()
+            },
+            VaultPolicy {
+                blank_node_graphs: true,
+                ..VaultPolicy::default()
+            },
+            VaultPolicy {
+                graphs: set(&["", "\u{e9}\u{4e2d}"]),
+                ..VaultPolicy::default()
+            },
+        ] {
+            let bytes = p.to_canonical_bytes();
+            assert_eq!(VaultPolicy::from_canonical_bytes(&bytes).unwrap(), p);
+        }
+    }
+
+    #[test]
+    fn policy_decoding_rejects_empty_and_unknown_version() {
+        assert!(VaultPolicy::from_canonical_bytes(&[]).is_err());
+        let mut b = full_policy().to_canonical_bytes();
+        b[0] = 2;
+        assert!(VaultPolicy::from_canonical_bytes(&b).is_err());
+        b[0] = 0;
+        assert!(VaultPolicy::from_canonical_bytes(&b).is_err());
+    }
+
+    #[test]
+    fn policy_decoding_rejects_reserved_flag_bits() {
+        for bit in 2..8 {
+            let mut b = full_policy().to_canonical_bytes();
+            b[1] |= 1 << bit;
+            assert!(VaultPolicy::from_canonical_bytes(&b).is_err(), "bit {bit}");
+        }
+    }
+
+    #[test]
+    fn policy_decoding_rejects_truncation_at_every_length() {
+        let b = full_policy().to_canonical_bytes();
+        for n in 0..b.len() {
+            assert!(VaultPolicy::from_canonical_bytes(&b[..n]).is_err(), "{n}");
+        }
+    }
+
+    #[test]
+    fn policy_decoding_rejects_trailing_bytes() {
+        let mut b = full_policy().to_canonical_bytes();
+        b.push(0);
+        assert!(VaultPolicy::from_canonical_bytes(&b).is_err());
+    }
+
+    #[test]
+    fn policy_decoding_rejects_unsorted_or_duplicate_entries() {
+        // version, flags, graphs: 2 entries "b","a" (not sorted), no prefixes
+        assert!(
+            VaultPolicy::from_canonical_bytes(&[1, 0, 2, 1, b'b', 1, b'a', 0]).is_err(),
+            "unsorted"
+        );
+        assert!(
+            VaultPolicy::from_canonical_bytes(&[1, 0, 2, 1, b'a', 1, b'a', 0]).is_err(),
+            "duplicate"
+        );
+        // sorted control
+        assert!(VaultPolicy::from_canonical_bytes(&[1, 0, 2, 1, b'a', 1, b'b', 0]).is_ok());
+    }
+
+    #[test]
+    fn policy_decoding_rejects_non_utf8_and_oversized_lengths() {
+        assert!(VaultPolicy::from_canonical_bytes(&[1, 0, 1, 1, 0xff, 0]).is_err());
+        // string length larger than the buffer
+        assert!(VaultPolicy::from_canonical_bytes(&[1, 0, 1, 100, b'a', 0]).is_err());
+        // entry count larger than the buffer (allocation guard)
+        let mut b = vec![1, 0];
+        write_varint(&mut b, u64::MAX >> 1);
+        assert!(VaultPolicy::from_canonical_bytes(&b).is_err());
+    }
+
+    #[test]
+    fn policy_decoding_rejects_non_canonical_varints() {
+        // count 1 written as 0x81 0x00
+        assert!(VaultPolicy::from_canonical_bytes(&[1, 0, 0x81, 0, 1, b'a', 0]).is_err());
+    }
+
+    #[test]
+    fn format_record_is_pinned_and_checked_exactly() {
+        assert_eq!(
+            FORMAT_RECORD,
+            b"format=1\nid_alg=hmac-sha256-128\nrecord=1\npad=32\n"
+        );
+        assert!(check_format_record(FORMAT_RECORD).is_ok());
+        assert!(check_format_record(b"").is_err());
+        assert!(check_format_record(b"format=2\nid_alg=hmac-sha256-128\nrecord=1\npad=32\n").is_err());
+        assert!(check_format_record(b"format=1\nid_alg=blake3-128\nrecord=1\npad=32\n").is_err());
+        assert!(check_format_record(b"format=1\nid_alg=hmac-sha256-128\nrecord=2\npad=32\n").is_err());
+        assert!(check_format_record(b"format=1\nid_alg=hmac-sha256-128\nrecord=1\npad=64\n").is_err());
+        let mut longer = FORMAT_RECORD.to_vec();
+        longer.push(b'\n');
+        assert!(check_format_record(&longer).is_err());
+        assert!(check_format_record(&FORMAT_RECORD[..FORMAT_RECORD.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn format_record_matches_the_record_constants() {
+        assert_eq!(RECORD_BLOCK, 32);
+        assert_eq!(RECORD_VERSION, 1);
+    }
 }

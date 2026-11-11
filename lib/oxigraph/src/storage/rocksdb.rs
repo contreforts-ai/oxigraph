@@ -1953,3 +1953,605 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "vault"))]
+#[expect(clippy::panic, clippy::unwrap_used, clippy::panic_in_result_fn)]
+mod vault_open_tests {
+    use super::*;
+    use crate::storage::vault::{
+        FORMAT_RECORD, META_FORMAT_KEY, META_K_ID_KEY, META_POLICY_KEY, VaultPolicy,
+    };
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    const SECRET_GRAPH: &str = "http://secret.example/graph-0123456789abcdef";
+
+    fn set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn policy() -> VaultPolicy {
+        VaultPolicy {
+            graphs: set(&[SECRET_GRAPH]),
+            graph_prefixes: set(&["http://secret.example/p/"]),
+            default_graph: false,
+            blank_node_graphs: true,
+        }
+    }
+
+    fn key(byte: u8) -> VaultKey {
+        VaultKey::new([byte; 32])
+    }
+
+    fn create(path: &Path) -> RocksDbStorage {
+        RocksDbStorage::open_with_vault(
+            path,
+            RocksDbStorageOptions::default(),
+            key(1),
+            policy(),
+        )
+        .unwrap()
+    }
+
+    fn open_rw(path: &Path, k: u8, p: VaultPolicy) -> Result<RocksDbStorage, StorageError> {
+        RocksDbStorage::open_with_vault(path, RocksDbStorageOptions::default(), key(k), p)
+    }
+
+    fn open_ro(path: &Path, k: u8) -> Result<RocksDbStorage, StorageError> {
+        RocksDbStorage::open_read_only_with_vault(path, key(k))
+    }
+
+    fn rejected<T>(r: Result<T, StorageError>, what: &str) -> StorageError {
+        match r {
+            Ok(_) => panic!("{what}: expected an error, the store opened"),
+            Err(e) => e,
+        }
+    }
+
+    /// Both read-write and read-only open refuse the directory.
+    fn assert_refused(path: &Path, what: &str) {
+        rejected(open_rw(path, 1, policy()), &format!("{what} (rw)"));
+        rejected(open_ro(path, 1), &format!("{what} (ro)"));
+    }
+
+    /// Opens the raw database (no meta check) for tampering.
+    fn tamper(path: &Path, f: impl FnOnce(&Db)) {
+        let db = Db::open_read_write_with_vault(
+            path,
+            RocksDbStorage::column_families_with_vault(),
+            RocksDbStorageOptions::default().into(),
+            VaultOptions {
+                key: key(1),
+                vault_column_families: vec![VAULT_TERMS_CF, VAULT_META_CF],
+            },
+        )
+        .unwrap();
+        f(&db);
+        db.flush().unwrap();
+    }
+
+    fn meta_get(db: &Db, name: &[u8]) -> Option<Vec<u8>> {
+        let cf = db.column_family(VAULT_META_CF).unwrap();
+        db.get(&cf, name).unwrap().map(|v| v.as_ref().to_vec())
+    }
+
+    fn meta_put(db: &Db, name: &[u8], value: &[u8]) {
+        let cf = db.column_family(VAULT_META_CF).unwrap();
+        db.insert(&cf, name, value).unwrap();
+    }
+
+    fn meta_remove(db: &Db, name: &[u8]) {
+        let cf = db.column_family(VAULT_META_CF).unwrap();
+        let mut t = db.start_transaction().unwrap();
+        t.remove(&cf, name);
+        t.commit().unwrap();
+    }
+
+    fn version_put(db: &Db, value: &[u8]) {
+        let cf = db.column_family(DEFAULT_CF).unwrap();
+        db.insert(&cf, b"oxversion", value).unwrap();
+    }
+
+    fn version_remove(db: &Db) {
+        let cf = db.column_family(DEFAULT_CF).unwrap();
+        let mut t = db.start_transaction().unwrap();
+        t.remove(&cf, b"oxversion");
+        t.commit().unwrap();
+    }
+
+    fn all_files_contain(dir: &Path, needle: &[u8]) -> bool {
+        fn walk(dir: &Path, needle: &[u8]) -> bool {
+            std::fs::read_dir(dir).unwrap().any(|e| {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, needle)
+                } else {
+                    let b = std::fs::read(&p).unwrap();
+                    b.windows(needle.len()).any(|w| w == needle)
+                }
+            })
+        }
+        walk(dir, needle)
+    }
+
+    // ---- creation ----
+
+    #[test]
+    fn creation_writes_exactly_the_three_meta_records_and_the_version() {
+        let dir = TempDir::new().unwrap();
+        drop(create(dir.path()));
+        tamper(dir.path(), |db| {
+            assert_eq!(meta_get(db, META_FORMAT_KEY).unwrap(), FORMAT_RECORD);
+            assert_eq!(meta_get(db, META_K_ID_KEY).unwrap().len(), 32);
+            assert_eq!(
+                meta_get(db, META_POLICY_KEY).unwrap(),
+                policy().to_canonical_bytes()
+            );
+            let meta = db.column_family(VAULT_META_CF).unwrap();
+            assert_eq!(db.snapshot().len(&meta).unwrap(), 3);
+            let default = db.column_family(DEFAULT_CF).unwrap();
+            assert_eq!(
+                db.get(&default, b"oxversion").unwrap().unwrap().as_ref(),
+                LATEST_STORAGE_VERSION.to_be_bytes()
+            );
+        });
+    }
+
+    #[test]
+    fn creation_exposes_the_policy() {
+        let dir = TempDir::new().unwrap();
+        let s = create(dir.path());
+        assert_eq!(s.vault_policy(), Some(&policy()));
+    }
+
+    #[test]
+    fn plain_store_has_no_vault_policy() {
+        let dir = TempDir::new().unwrap();
+        let s = RocksDbStorage::open(dir.path()).unwrap();
+        assert_eq!(s.vault_policy(), None);
+    }
+
+    #[test]
+    fn data_key_is_random_per_store() {
+        let (a, b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        drop(create(a.path()));
+        drop(create(b.path()));
+        let mut ids = Vec::new();
+        for d in [&a, &b] {
+            tamper(d.path(), |db| ids.push(meta_get(db, META_K_ID_KEY).unwrap()));
+        }
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[0], vec![0; 32]);
+    }
+
+    #[test]
+    fn meta_is_sealed_on_disk_with_a_positive_control() {
+        let plain_dir = TempDir::new().unwrap();
+        {
+            // control: the same IRI stored in a plain column family is found by the scan
+            let s = RocksDbStorage::open(plain_dir.path()).unwrap();
+            s.db.insert(&s.default_cf, SECRET_GRAPH.as_bytes(), b"x").unwrap();
+            s.flush().unwrap();
+        }
+        assert!(all_files_contain(plain_dir.path(), SECRET_GRAPH.as_bytes()));
+
+        let dir = TempDir::new().unwrap();
+        let k_id;
+        {
+            let s = create(dir.path());
+            s.flush().unwrap();
+            k_id = s.vault_hasher().unwrap().clone_key_for_tests();
+        }
+        assert!(!all_files_contain(dir.path(), SECRET_GRAPH.as_bytes()));
+        assert!(!all_files_contain(dir.path(), &k_id));
+    }
+
+    // ---- reopen ----
+
+    #[test]
+    fn reopen_with_the_right_key_and_policy_keeps_policy_and_data_key() {
+        let dir = TempDir::new().unwrap();
+        let term = EncodedTerm::from(NamedNodeRef::new_unchecked("http://example.com/s"));
+        let id = {
+            let s = create(dir.path());
+            s.vault_hasher().unwrap().id(&term)
+        };
+        let s = open_rw(dir.path(), 1, policy()).unwrap();
+        assert_eq!(s.vault_policy(), Some(&policy()));
+        assert_eq!(s.vault_hasher().unwrap().id(&term), id);
+        drop(s);
+        let s = open_ro(dir.path(), 1).unwrap();
+        assert_eq!(s.vault_policy(), Some(&policy()));
+        assert_eq!(s.vault_hasher().unwrap().id(&term), id);
+        assert!(!s.db.is_writable());
+    }
+
+    #[test]
+    fn reopen_does_not_regenerate_the_data_key() {
+        let dir = TempDir::new().unwrap();
+        drop(create(dir.path()));
+        let mut before = None;
+        tamper(dir.path(), |db| before = meta_get(db, META_K_ID_KEY));
+        drop(open_rw(dir.path(), 1, policy()).unwrap());
+        let mut after = None;
+        tamper(dir.path(), |db| after = meta_get(db, META_K_ID_KEY));
+        assert!(before.is_some());
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn plain_quads_survive_a_vault_reopen() {
+        let dir = TempDir::new().unwrap();
+        let ex = NamedNodeRef::new_unchecked("http://example.com/1");
+        let q = QuadRef::new(ex, ex, ex, GraphNameRef::DefaultGraph);
+        {
+            let s = create(dir.path());
+            let mut w = s.start_transaction().unwrap();
+            w.insert(q);
+            w.commit().unwrap();
+            s.flush().unwrap();
+        }
+        let s = open_rw(dir.path(), 1, policy()).unwrap();
+        assert!(s.snapshot().contains(&EncodedQuad::from(q)).unwrap());
+    }
+
+    // ---- wrong key ----
+
+    #[test]
+    fn wrong_key_is_refused_and_changes_nothing() {
+        let dir = TempDir::new().unwrap();
+        drop(create(dir.path()));
+        rejected(open_rw(dir.path(), 2, policy()), "rw wrong key");
+        rejected(open_ro(dir.path(), 2), "ro wrong key");
+        // still opens with the right key, meta intact
+        let s = open_rw(dir.path(), 1, policy()).unwrap();
+        assert_eq!(s.vault_policy(), Some(&policy()));
+    }
+
+    // ---- plain vs vault ----
+
+    #[test]
+    fn plain_open_of_a_vault_store_is_refused() {
+        let dir = TempDir::new().unwrap();
+        drop(create(dir.path()));
+        rejected(RocksDbStorage::open(dir.path()), "plain rw on vault");
+        rejected(RocksDbStorage::open_read_only(dir.path()), "plain ro on vault");
+        // the vault store is unharmed
+        assert!(open_rw(dir.path(), 1, policy()).is_ok());
+    }
+
+    #[test]
+    fn vault_open_of_a_plain_store_is_refused_and_never_converts_it() {
+        let dir = TempDir::new().unwrap();
+        let ex = NamedNodeRef::new_unchecked("http://example.com/1");
+        let q = QuadRef::new(ex, ex, ex, GraphNameRef::DefaultGraph);
+        {
+            let s = RocksDbStorage::open(dir.path()).unwrap();
+            let mut w = s.start_transaction().unwrap();
+            w.insert(q);
+            w.commit().unwrap();
+            s.flush().unwrap();
+        }
+        rejected(open_rw(dir.path(), 1, policy()), "vault rw on plain");
+        rejected(open_ro(dir.path(), 1), "vault ro on plain");
+        let s = RocksDbStorage::open(dir.path()).unwrap();
+        assert!(s.snapshot().contains(&EncodedQuad::from(q)).unwrap());
+        assert!(s.db.column_family(VAULT_META_CF).is_err());
+    }
+
+    #[test]
+    fn vault_open_of_an_empty_plain_store_is_refused() {
+        let dir = TempDir::new().unwrap();
+        drop(RocksDbStorage::open(dir.path()).unwrap());
+        rejected(open_rw(dir.path(), 1, policy()), "vault rw on empty plain");
+    }
+
+    #[test]
+    fn read_only_vault_open_never_creates_a_store() {
+        let dir = TempDir::new().unwrap();
+        rejected(open_ro(dir.path(), 1), "ro on empty dir");
+        // and nothing was created behind our back: a read-write plain open starts clean
+        let s = RocksDbStorage::open(dir.path()).unwrap();
+        assert!(s.db.column_family(VAULT_META_CF).is_err());
+    }
+
+    // ---- policy mismatch ----
+
+    #[test]
+    fn policy_mismatch_on_reopen_is_refused_for_every_field() {
+        let dir = TempDir::new().unwrap();
+        drop(create(dir.path()));
+        let base = policy();
+        let variants = [
+            (
+                "graphs",
+                VaultPolicy {
+                    graphs: set(&["http://other/"]),
+                    ..base.clone()
+                },
+            ),
+            (
+                "graphs superset",
+                VaultPolicy {
+                    graphs: set(&[SECRET_GRAPH, "http://more/"]),
+                    ..base.clone()
+                },
+            ),
+            (
+                "graphs empty",
+                VaultPolicy {
+                    graphs: BTreeSet::new(),
+                    ..base.clone()
+                },
+            ),
+            (
+                "prefixes",
+                VaultPolicy {
+                    graph_prefixes: set(&["http://secret.example/q/"]),
+                    ..base.clone()
+                },
+            ),
+            (
+                "default graph",
+                VaultPolicy {
+                    default_graph: true,
+                    ..base.clone()
+                },
+            ),
+            (
+                "blank node graphs",
+                VaultPolicy {
+                    blank_node_graphs: false,
+                    ..base.clone()
+                },
+            ),
+            ("empty policy", VaultPolicy::default()),
+        ];
+        for (name, p) in variants {
+            let e = rejected(open_rw(dir.path(), 1, p), name);
+            assert!(e.to_string().contains("policy"), "{name}: {e}");
+        }
+        // the stored policy was not modified by the failed attempts
+        let s = open_rw(dir.path(), 1, policy()).unwrap();
+        assert_eq!(s.vault_policy(), Some(&policy()));
+    }
+
+    #[test]
+    fn policy_order_of_construction_does_not_matter() {
+        let dir = TempDir::new().unwrap();
+        let a = VaultPolicy {
+            graphs: set(&["http://a/", "http://b/"]),
+            ..VaultPolicy::default()
+        };
+        drop(open_rw(dir.path(), 1, a).unwrap());
+        let b = VaultPolicy {
+            graphs: set(&["http://b/", "http://a/"]),
+            ..VaultPolicy::default()
+        };
+        assert!(open_rw(dir.path(), 1, b).is_ok());
+    }
+
+    // ---- missing / corrupt vault_meta ----
+
+    #[test]
+    fn missing_vault_meta_record_is_refused_not_recreated() {
+        for name in [META_FORMAT_KEY, META_K_ID_KEY, META_POLICY_KEY] {
+            let dir = TempDir::new().unwrap();
+            drop(create(dir.path()));
+            tamper(dir.path(), |db| meta_remove(db, name));
+            assert_refused(dir.path(), &format!("missing {}", String::from_utf8_lossy(name)));
+        }
+    }
+
+    #[test]
+    fn entirely_empty_vault_meta_on_an_initialised_store_is_refused() {
+        let dir = TempDir::new().unwrap();
+        drop(create(dir.path()));
+        tamper(dir.path(), |db| {
+            for n in [META_FORMAT_KEY, META_K_ID_KEY, META_POLICY_KEY] {
+                meta_remove(db, n);
+            }
+        });
+        let e = rejected(open_rw(dir.path(), 1, policy()), "empty meta");
+        // and a second attempt still refuses: no data key was generated
+        rejected(open_rw(dir.path(), 1, policy()), "empty meta, again");
+        drop(e);
+        tamper(dir.path(), |db| assert_eq!(meta_get(db, META_K_ID_KEY), None));
+    }
+
+    #[test]
+    fn unknown_format_record_is_refused() {
+        for bad in [
+            &b""[..],
+            b"format=2\nid_alg=hmac-sha256-128\nrecord=1\npad=32\n",
+            b"format=1\nid_alg=blake3-128\nrecord=1\npad=32\n",
+            b"format=1\nid_alg=hmac-sha256-128\nrecord=1\npad=32\nextra=1\n",
+        ] {
+            let dir = TempDir::new().unwrap();
+            drop(create(dir.path()));
+            tamper(dir.path(), |db| meta_put(db, META_FORMAT_KEY, bad));
+            assert_refused(dir.path(), "bad format");
+        }
+    }
+
+    #[test]
+    fn data_key_of_the_wrong_length_is_refused() {
+        for len in [0, 1, 31, 33, 64] {
+            let dir = TempDir::new().unwrap();
+            drop(create(dir.path()));
+            tamper(dir.path(), |db| meta_put(db, META_K_ID_KEY, &vec![9; len]));
+            assert_refused(dir.path(), &format!("k_id of {len} bytes"));
+        }
+    }
+
+    #[test]
+    fn corrupt_policy_record_is_refused() {
+        let good = policy().to_canonical_bytes();
+        let mut reserved = good.clone();
+        reserved[1] |= 0x80;
+        let mut trailing = good.clone();
+        trailing.push(0);
+        for bad in [
+            vec![],
+            vec![0xff; 8],
+            good[..good.len() - 1].to_vec(),
+            reserved,
+            trailing,
+        ] {
+            let dir = TempDir::new().unwrap();
+            drop(create(dir.path()));
+            tamper(dir.path(), |db| meta_put(db, META_POLICY_KEY, &bad));
+            assert_refused(dir.path(), "corrupt policy");
+        }
+    }
+
+    #[test]
+    fn well_formed_but_different_stored_policy_is_a_mismatch_not_silently_adopted() {
+        let dir = TempDir::new().unwrap();
+        drop(create(dir.path()));
+        let other = VaultPolicy {
+            default_graph: true,
+            ..policy()
+        };
+        tamper(dir.path(), |db| {
+            meta_put(db, META_POLICY_KEY, &other.to_canonical_bytes());
+        });
+        // the caller's policy (the original) no longer matches what is stored
+        let e = rejected(open_rw(dir.path(), 1, policy()), "swapped policy");
+        assert!(e.to_string().contains("policy"), "{e}");
+    }
+
+    #[test]
+    fn unknown_extra_meta_record_is_refused() {
+        let dir = TempDir::new().unwrap();
+        drop(create(dir.path()));
+        tamper(dir.path(), |db| meta_put(db, b"surprise", b"1"));
+        assert_refused(dir.path(), "extra meta record");
+    }
+
+    #[test]
+    fn meta_record_moved_under_another_name_is_refused() {
+        // sealed values are bound to their key: swap policy and format contents
+        let dir = TempDir::new().unwrap();
+        drop(create(dir.path()));
+        tamper(dir.path(), |db| {
+            let p = meta_get(db, META_POLICY_KEY).unwrap();
+            let f = meta_get(db, META_FORMAT_KEY).unwrap();
+            meta_put(db, META_POLICY_KEY, &f);
+            meta_put(db, META_FORMAT_KEY, &p);
+        });
+        assert_refused(dir.path(), "swapped meta contents");
+    }
+
+    // ---- format version / fresh-store detection ----
+
+    #[test]
+    fn vault_store_below_the_latest_version_is_not_migrated() {
+        for v in [0_u64, 1] {
+            let dir = TempDir::new().unwrap();
+            drop(create(dir.path()));
+            tamper(dir.path(), |db| version_put(db, &v.to_be_bytes()));
+            assert_refused(dir.path(), &format!("version {v}"));
+            tamper(dir.path(), |db| {
+                let cf = db.column_family(DEFAULT_CF).unwrap();
+                assert_eq!(
+                    db.get(&cf, b"oxversion").unwrap().unwrap().as_ref(),
+                    v.to_be_bytes(),
+                    "a refused open must not rewrite the version"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn vault_store_with_a_too_recent_or_malformed_version_is_refused() {
+        for v in [
+            (LATEST_STORAGE_VERSION + 1).to_be_bytes().to_vec(),
+            vec![1, 2, 3],
+            vec![],
+        ] {
+            let dir = TempDir::new().unwrap();
+            drop(create(dir.path()));
+            tamper(dir.path(), |db| version_put(db, &v));
+            assert_refused(dir.path(), "bad version");
+        }
+    }
+
+    #[test]
+    fn meta_without_a_version_is_refused() {
+        // creation writes meta and version atomically, so this state is tampering
+        let dir = TempDir::new().unwrap();
+        drop(create(dir.path()));
+        tamper(dir.path(), version_remove);
+        assert_refused(dir.path(), "meta but no version");
+    }
+
+    #[test]
+    fn no_version_but_data_in_a_vault_column_family_is_not_treated_as_fresh() {
+        let dir = TempDir::new().unwrap();
+        drop(create(dir.path()));
+        tamper(dir.path(), |db| {
+            version_remove(db);
+            for n in [META_FORMAT_KEY, META_K_ID_KEY, META_POLICY_KEY] {
+                meta_remove(db, n);
+            }
+            let cf = db.column_family("vault_spog").unwrap();
+            db.insert(&cf, &[7; 64], b"").unwrap();
+        });
+        assert_refused(dir.path(), "leftover vault index data");
+    }
+
+    #[test]
+    fn no_version_but_data_in_vault_terms_is_not_treated_as_fresh() {
+        let dir = TempDir::new().unwrap();
+        drop(create(dir.path()));
+        tamper(dir.path(), |db| {
+            version_remove(db);
+            for n in [META_FORMAT_KEY, META_K_ID_KEY, META_POLICY_KEY] {
+                meta_remove(db, n);
+            }
+            let cf = db.column_family(VAULT_TERMS_CF).unwrap();
+            db.insert(&cf, &[7; 16], &[0; 32]).unwrap();
+        });
+        assert_refused(dir.path(), "leftover vault_terms data");
+    }
+
+    #[test]
+    fn fully_wiped_initialised_vault_db_is_treated_as_fresh_only_when_everything_is_empty() {
+        // version and meta gone, nothing else: indistinguishable from a new
+        // directory, so creation is allowed and writes a consistent state.
+        let dir = TempDir::new().unwrap();
+        drop(create(dir.path()));
+        tamper(dir.path(), |db| {
+            version_remove(db);
+            for n in [META_FORMAT_KEY, META_K_ID_KEY, META_POLICY_KEY] {
+                meta_remove(db, n);
+            }
+        });
+        let s = open_rw(dir.path(), 1, policy()).unwrap();
+        assert_eq!(s.vault_policy(), Some(&policy()));
+        drop(s);
+        assert!(open_ro(dir.path(), 1).is_ok());
+    }
+
+    #[test]
+    fn existing_store_with_plain_data_but_no_meta_is_refused() {
+        // a vault DB whose meta vanished while quads exist must not be re-keyed
+        let dir = TempDir::new().unwrap();
+        let ex = NamedNodeRef::new_unchecked("http://example.com/1");
+        {
+            let s = create(dir.path());
+            let mut w = s.start_transaction().unwrap();
+            w.insert(QuadRef::new(ex, ex, ex, GraphNameRef::DefaultGraph));
+            w.commit().unwrap();
+            s.flush().unwrap();
+        }
+        tamper(dir.path(), |db| {
+            for n in [META_FORMAT_KEY, META_K_ID_KEY, META_POLICY_KEY] {
+                meta_remove(db, n);
+            }
+        });
+        assert_refused(dir.path(), "plain data but no meta");
+    }
+}
