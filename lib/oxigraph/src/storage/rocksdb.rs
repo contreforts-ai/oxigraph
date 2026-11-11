@@ -19,6 +19,11 @@ use crate::storage::rocksdb_wrapper::{
 };
 #[cfg(feature = "vault")]
 use crate::storage::rocksdb_wrapper::{VaultKey, VaultOptions};
+#[cfg(feature = "vault")]
+use crate::storage::vault::{
+    FORMAT_RECORD, META_FORMAT_KEY, META_K_ID_KEY, META_POLICY_KEY, META_RECORD_COUNT, VaultHasher,
+    VaultPolicy, check_format_record,
+};
 use crate::storage::{DEFAULT_BULK_LOAD_BATCH_SIZE, map_thread_result};
 use rustc_hash::{FxBuildHasher, FxHashSet};
 #[cfg(feature = "rdf-12")]
@@ -34,6 +39,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::{io, thread};
+#[cfg(feature = "vault")]
+use zeroize::Zeroizing;
 
 const BATCH_SIZE: usize = 100_000;
 const LATEST_STORAGE_VERSION: u64 = 2;
@@ -101,6 +108,16 @@ pub struct RocksDbStorage {
     dpos_cf: ColumnFamily,
     dosp_cf: ColumnFamily,
     graphs_cf: ColumnFamily,
+    /// Policy and keyed hasher of a vault store, `None` for a plain store.
+    #[cfg(feature = "vault")]
+    vault: Option<Arc<VaultState>>,
+}
+
+/// What `vault_meta` holds, loaded and verified at open.
+#[cfg(feature = "vault")]
+struct VaultState {
+    policy: VaultPolicy,
+    hasher: VaultHasher,
 }
 
 impl RocksDbStorage {
@@ -126,14 +143,22 @@ impl RocksDbStorage {
     /// Opens (or creates) a store with the vault column families declared:
     /// `vault_terms` and `vault_meta` sealed by oxnative, the others plain.
     /// Plain quads keep going to the plain column families.
+    ///
+    /// A new directory is initialised with the `vault_meta` records (format,
+    /// random data key, `policy`). An existing one must hold valid records and
+    /// the very same `policy` (the policy is immutable after creation). Every
+    /// other situation (wrong key, plain store, missing or corrupt records,
+    /// outdated version) is an error: the store is never created over
+    /// existing data and never migrated.
     #[cfg(feature = "vault")]
     #[cfg_attr(not(test), expect(dead_code, reason = "used by the vault phases"))]
     pub fn open_with_vault(
         path: &Path,
         options: RocksDbStorageOptions,
         key: VaultKey,
+        policy: VaultPolicy,
     ) -> Result<Self, StorageError> {
-        Self::setup(Db::open_read_write_with_vault(
+        let db = Db::open_read_write_with_vault(
             path,
             Self::column_families_with_vault(),
             options.into(),
@@ -141,21 +166,150 @@ impl RocksDbStorage {
                 key,
                 vault_column_families: vec![VAULT_TERMS_CF, VAULT_META_CF],
             },
-        )?)
+        )?;
+        let vault = Self::load_or_create_vault_state(&db, Some(&policy))?;
+        Self::setup_with(db, Some(Arc::new(vault)))
     }
 
-    /// Read-only counterpart of [`Self::open_with_vault`].
+    /// Read-only counterpart of [`Self::open_with_vault`]: never creates the
+    /// records, and takes the policy from them.
     #[cfg(feature = "vault")]
     #[cfg_attr(not(test), expect(dead_code, reason = "used by the vault phases"))]
     pub fn open_read_only_with_vault(path: &Path, key: VaultKey) -> Result<Self, StorageError> {
-        Self::setup(Db::open_read_only_with_vault(
+        let db = Db::open_read_only_with_vault(
             path,
             Self::column_families_with_vault(),
             VaultOptions {
                 key,
                 vault_column_families: vec![VAULT_TERMS_CF, VAULT_META_CF],
             },
-        )?)
+        )?;
+        let vault = Self::load_or_create_vault_state(&db, None)?;
+        Self::setup_with(db, Some(Arc::new(vault)))
+    }
+
+    /// The vaulted-graph policy, `None` for a plain store.
+    #[cfg(feature = "vault")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the vault phases"))]
+    pub fn vault_policy(&self) -> Option<&VaultPolicy> {
+        self.vault.as_deref().map(|v| &v.policy)
+    }
+
+    /// The keyed term id hasher, `None` for a plain store.
+    #[cfg(feature = "vault")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the vault phases"))]
+    pub fn vault_hasher(&self) -> Option<&VaultHasher> {
+        self.vault.as_deref().map(|v| &v.hasher)
+    }
+
+    /// Fail-closed open sequence, run before anything else touches the store
+    /// (in particular before `migrate`). `policy` is `Some` for read-write
+    /// opens, which may create the store, and `None` for read-only opens.
+    #[cfg(feature = "vault")]
+    fn load_or_create_vault_state(
+        db: &Db,
+        policy: Option<&VaultPolicy>,
+    ) -> Result<VaultState, StorageError> {
+        let meta_cf = db.column_family(VAULT_META_CF)?;
+        let default_cf = db.column_family(DEFAULT_CF)?;
+        let version = db.get(&default_cf, b"oxversion")?;
+        if db.snapshot().is_empty(&meta_cf)? {
+            // Only a store with nothing in it at all is new. Anything else lost
+            // its records: creating fresh ones would re-key a store whose
+            // existing entries are bound to the lost data key.
+            if version.is_some() || !Self::is_vault_db_empty(db)? {
+                return Err(CorruptionError::msg(
+                    "The vault store has no vault_meta records but is not empty: refusing to initialise it",
+                )
+                .into());
+            }
+            let Some(policy) = policy else {
+                return Err(StorageError::Other(
+                    "The vault store is empty: it must be created by a read-write open".into(),
+                ));
+            };
+            let k_id = Zeroizing::new(rand::random::<[u8; 32]>());
+            let policy_bytes = policy.to_canonical_bytes();
+            let mut t = db.start_transaction()?;
+            t.insert(&meta_cf, META_FORMAT_KEY, FORMAT_RECORD);
+            t.insert(&meta_cf, META_K_ID_KEY, &k_id[..]);
+            t.insert(&meta_cf, META_POLICY_KEY, &policy_bytes);
+            t.insert(
+                &default_cf,
+                b"oxversion",
+                &LATEST_STORAGE_VERSION.to_be_bytes(),
+            );
+            t.commit()?;
+            db.flush()?;
+            return Ok(VaultState {
+                policy: policy.clone(),
+                hasher: VaultHasher::new(*k_id),
+            });
+        }
+        if db.snapshot().len(&meta_cf)? != META_RECORD_COUNT {
+            return Err(
+                CorruptionError::msg("Invalid vault_meta: unexpected number of records").into(),
+            );
+        }
+        let record = |name: &[u8]| -> Result<Vec<u8>, StorageError> {
+            db.get(&meta_cf, name)?
+                .map(|v| v.as_ref().to_vec())
+                .ok_or_else(|| {
+                    CorruptionError::msg(format!(
+                        "Invalid vault_meta: missing record {}",
+                        String::from_utf8_lossy(name)
+                    ))
+                    .into()
+                })
+        };
+        check_format_record(&record(META_FORMAT_KEY)?)?;
+        let k_id: [u8; 32] = Zeroizing::new(record(META_K_ID_KEY)?)
+            .as_slice()
+            .try_into()
+            .map_err(|_| {
+                CorruptionError::msg("Invalid vault_meta: the data key is not 32 bytes")
+            })?;
+        let stored_policy = VaultPolicy::from_canonical_bytes(&record(META_POLICY_KEY)?)?;
+        // The version is checked here, before `migrate` could rewrite it.
+        let version = version.ok_or_else(|| {
+            CorruptionError::msg("The vault store has vault_meta records but no version")
+        })?;
+        let version = u64::from_be_bytes(version.as_ref().try_into().map_err(|_| {
+            CorruptionError::msg("Error while parsing the version key of the vault store")
+        })?);
+        if version != LATEST_STORAGE_VERSION {
+            return Err(CorruptionError::msg(format!(
+                "The vault store uses the encoding version {version}, only {LATEST_STORAGE_VERSION} is supported (vault stores are never migrated, dump and load instead)"
+            ))
+            .into());
+        }
+        if let Some(policy) = policy {
+            if *policy != stored_policy {
+                return Err(StorageError::Other(
+                    "The vault policy given does not match the policy of the store, which is immutable after creation (dump and load to change it)".into(),
+                ));
+            }
+        }
+        Ok(VaultState {
+            policy: stored_policy,
+            hasher: VaultHasher::new(k_id),
+        })
+    }
+
+    /// True when no column family holds anything.
+    #[cfg(feature = "vault")]
+    fn is_vault_db_empty(db: &Db) -> Result<bool, StorageError> {
+        let reader = db.snapshot();
+        for name in Self::column_families_with_vault()
+            .iter()
+            .map(|cf| cf.name)
+            .chain([DEFAULT_CF])
+        {
+            if !reader.is_empty(&db.column_family(name)?)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     #[cfg(feature = "vault")]
@@ -247,6 +401,17 @@ impl RocksDbStorage {
     }
 
     fn setup(db: Db) -> Result<Self, StorageError> {
+        Self::setup_with(
+            db,
+            #[cfg(feature = "vault")]
+            None,
+        )
+    }
+
+    fn setup_with(
+        db: Db,
+        #[cfg(feature = "vault")] vault: Option<Arc<VaultState>>,
+    ) -> Result<Self, StorageError> {
         let this = Self {
             default_cf: db.column_family(DEFAULT_CF)?,
             id2str_cf: db.column_family(ID2STR_CF)?,
@@ -261,6 +426,8 @@ impl RocksDbStorage {
             dosp_cf: db.column_family(DOSP_CF)?,
             graphs_cf: db.column_family(GRAPHS_CF)?,
             db,
+            #[cfg(feature = "vault")]
+            vault,
         };
         this.migrate()?;
         Ok(this)
@@ -1888,6 +2055,7 @@ mod tests {
             path.as_ref(),
             RocksDbStorageOptions::default(),
             vault_key(),
+            VaultPolicy::default(),
         )?;
         for name in [VAULT_TERMS_CF, VAULT_META_CF] {
             assert!(storage.db.column_family(name)?.is_sealed(), "{name}");
@@ -1926,6 +2094,7 @@ mod tests {
                 path.as_ref(),
                 RocksDbStorageOptions::default(),
                 vault_key(),
+                VaultPolicy::default(),
             )?;
             // The vault column families exist, and stay empty: only plain quads are loaded.
             let vault_terms = storage.db.column_family(VAULT_TERMS_CF)?;
@@ -1958,6 +2127,7 @@ mod tests {
 #[expect(clippy::panic, clippy::unwrap_used, clippy::panic_in_result_fn)]
 mod vault_open_tests {
     use super::*;
+    use crate::model::NamedNodeRef;
     use crate::storage::vault::{
         FORMAT_RECORD, META_FORMAT_KEY, META_K_ID_KEY, META_POLICY_KEY, VaultPolicy,
     };
@@ -1985,13 +2155,8 @@ mod vault_open_tests {
     }
 
     fn create(path: &Path) -> RocksDbStorage {
-        RocksDbStorage::open_with_vault(
-            path,
-            RocksDbStorageOptions::default(),
-            key(1),
-            policy(),
-        )
-        .unwrap()
+        RocksDbStorage::open_with_vault(path, RocksDbStorageOptions::default(), key(1), policy())
+            .unwrap()
     }
 
     fn open_rw(path: &Path, k: u8, p: VaultPolicy) -> Result<RocksDbStorage, StorageError> {
@@ -2119,7 +2284,9 @@ mod vault_open_tests {
         drop(create(b.path()));
         let mut ids = Vec::new();
         for d in [&a, &b] {
-            tamper(d.path(), |db| ids.push(meta_get(db, META_K_ID_KEY).unwrap()));
+            tamper(d.path(), |db| {
+                ids.push(meta_get(db, META_K_ID_KEY).unwrap())
+            });
         }
         assert_ne!(ids[0], ids[1]);
         assert_ne!(ids[0], vec![0; 32]);
@@ -2131,18 +2298,17 @@ mod vault_open_tests {
         {
             // control: the same IRI stored in a plain column family is found by the scan
             let s = RocksDbStorage::open(plain_dir.path()).unwrap();
-            s.db.insert(&s.default_cf, SECRET_GRAPH.as_bytes(), b"x").unwrap();
+            s.db.insert(&s.default_cf, SECRET_GRAPH.as_bytes(), b"x")
+                .unwrap();
             s.flush().unwrap();
         }
         assert!(all_files_contain(plain_dir.path(), SECRET_GRAPH.as_bytes()));
 
         let dir = TempDir::new().unwrap();
-        let k_id;
-        {
-            let s = create(dir.path());
-            s.flush().unwrap();
-            k_id = s.vault_hasher().unwrap().clone_key_for_tests();
-        }
+        drop(create(dir.path()));
+        let mut k_id = Vec::new();
+        tamper(dir.path(), |db| k_id = meta_get(db, META_K_ID_KEY).unwrap());
+        assert_eq!(k_id.len(), 32);
         assert!(!all_files_contain(dir.path(), SECRET_GRAPH.as_bytes()));
         assert!(!all_files_contain(dir.path(), &k_id));
     }
@@ -2216,7 +2382,10 @@ mod vault_open_tests {
         let dir = TempDir::new().unwrap();
         drop(create(dir.path()));
         rejected(RocksDbStorage::open(dir.path()), "plain rw on vault");
-        rejected(RocksDbStorage::open_read_only(dir.path()), "plain ro on vault");
+        rejected(
+            RocksDbStorage::open_read_only(dir.path()),
+            "plain ro on vault",
+        );
         // the vault store is unharmed
         assert!(open_rw(dir.path(), 1, policy()).is_ok());
     }
@@ -2340,7 +2509,10 @@ mod vault_open_tests {
             let dir = TempDir::new().unwrap();
             drop(create(dir.path()));
             tamper(dir.path(), |db| meta_remove(db, name));
-            assert_refused(dir.path(), &format!("missing {}", String::from_utf8_lossy(name)));
+            assert_refused(
+                dir.path(),
+                &format!("missing {}", String::from_utf8_lossy(name)),
+            );
         }
     }
 
@@ -2357,7 +2529,9 @@ mod vault_open_tests {
         // and a second attempt still refuses: no data key was generated
         rejected(open_rw(dir.path(), 1, policy()), "empty meta, again");
         drop(e);
-        tamper(dir.path(), |db| assert_eq!(meta_get(db, META_K_ID_KEY), None));
+        tamper(dir.path(), |db| {
+            assert_eq!(meta_get(db, META_K_ID_KEY), None)
+        });
     }
 
     #[test]

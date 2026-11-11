@@ -112,6 +112,81 @@ impl VaultPolicy {
     }
 }
 
+/// Keys of the `vault_meta` column family. Exactly these three records exist.
+pub const META_FORMAT_KEY: &[u8] = b"format";
+pub const META_K_ID_KEY: &[u8] = b"k_id";
+pub const META_POLICY_KEY: &[u8] = b"policy";
+/// Number of records of `vault_meta`; any other count is refused.
+pub const META_RECORD_COUNT: usize = 3;
+
+/// The `format` record: on-disk vault format, term id algorithm, `vault_terms`
+/// record version and padding block. Compared byte for byte: any difference
+/// is an unknown format and is refused.
+pub const FORMAT_RECORD: &[u8] = b"format=1\nid_alg=hmac-sha256-128\nrecord=1\npad=32\n";
+
+fn corrupt_meta(msg: &str) -> StorageError {
+    CorruptionError::msg(format!("Invalid vault_meta: {msg}")).into()
+}
+
+/// Fails closed unless `record` is exactly the format this build writes.
+pub fn check_format_record(record: &[u8]) -> Result<(), StorageError> {
+    if record == FORMAT_RECORD {
+        Ok(())
+    } else {
+        Err(corrupt_meta("unknown or unsupported vault format record"))
+    }
+}
+
+impl VaultPolicy {
+    /// Strict inverse of [`Self::to_canonical_bytes`]: rejects unknown
+    /// versions, reserved flag bits, truncation, trailing bytes, non UTF-8,
+    /// unsorted or duplicate entries and non canonical varints.
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, StorageError> {
+        Self::decode_canonical(bytes)
+            .map_err(|e| CorruptionError::msg(format!("Invalid vault policy record: {e}")).into())
+    }
+
+    fn decode_canonical(bytes: &[u8]) -> Result<Self, StorageError> {
+        let mut buf = bytes;
+        let header = read_bytes(&mut buf, 2)?;
+        if header[0] != POLICY_VERSION {
+            return Err(corrupt("unknown policy version"));
+        }
+        if header[1] & !0b11 != 0 {
+            return Err(corrupt("reserved policy flags are set"));
+        }
+        let mut sets = [BTreeSet::new(), BTreeSet::new()];
+        for set in &mut sets {
+            let n = read_varint(&mut buf)?;
+            // every entry takes at least one byte: bounds the loop
+            if n > buf.len() as u64 {
+                return Err(corrupt("entry count exceeds record"));
+            }
+            let mut previous: Option<&str> = None;
+            for _ in 0..n {
+                let len = read_varint(&mut buf)?;
+                let s = std::str::from_utf8(read_bytes(&mut buf, len)?)
+                    .map_err(|_| corrupt("string is not UTF-8"))?;
+                if previous.is_some_and(|p| p >= s) {
+                    return Err(corrupt("entries are not strictly sorted"));
+                }
+                previous = Some(s);
+                set.insert(s.to_owned());
+            }
+        }
+        if !buf.is_empty() {
+            return Err(corrupt("trailing bytes"));
+        }
+        let [graphs, graph_prefixes] = sets;
+        Ok(Self {
+            graphs,
+            graph_prefixes,
+            default_graph: header[1] & 1 != 0,
+            blank_node_graphs: header[1] & 2 != 0,
+        })
+    }
+}
+
 /// Keyed 16-byte term id, the only thing vault index keys hold.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct VaultId(pub [u8; 16]);
@@ -971,10 +1046,16 @@ mod tests {
         );
         assert!(check_format_record(FORMAT_RECORD).is_ok());
         assert!(check_format_record(b"").is_err());
-        assert!(check_format_record(b"format=2\nid_alg=hmac-sha256-128\nrecord=1\npad=32\n").is_err());
+        assert!(
+            check_format_record(b"format=2\nid_alg=hmac-sha256-128\nrecord=1\npad=32\n").is_err()
+        );
         assert!(check_format_record(b"format=1\nid_alg=blake3-128\nrecord=1\npad=32\n").is_err());
-        assert!(check_format_record(b"format=1\nid_alg=hmac-sha256-128\nrecord=2\npad=32\n").is_err());
-        assert!(check_format_record(b"format=1\nid_alg=hmac-sha256-128\nrecord=1\npad=64\n").is_err());
+        assert!(
+            check_format_record(b"format=1\nid_alg=hmac-sha256-128\nrecord=2\npad=32\n").is_err()
+        );
+        assert!(
+            check_format_record(b"format=1\nid_alg=hmac-sha256-128\nrecord=1\npad=64\n").is_err()
+        );
         let mut longer = FORMAT_RECORD.to_vec();
         longer.push(b'\n');
         assert!(check_format_record(&longer).is_err());
