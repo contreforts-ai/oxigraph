@@ -133,10 +133,7 @@ impl VaultPolicy {
         let mut sets = [BTreeSet::new(), BTreeSet::new()];
         for set in &mut sets {
             let n = read_varint(&mut buf)?;
-            // every entry takes at least one byte: bounds the loop
-            if n > buf.len() as u64 {
-                return Err(corrupt("entry count exceeds record"));
-            }
+            // every entry consumes at least one byte, so a huge count ends in an error
             let mut previous: Option<&str> = None;
             for _ in 0..n {
                 let len = read_varint(&mut buf)?;

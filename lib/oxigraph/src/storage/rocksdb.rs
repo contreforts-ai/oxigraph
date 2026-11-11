@@ -2710,6 +2710,59 @@ mod vault_open_tests {
     }
 
     #[test]
+    fn no_version_but_an_entry_in_the_default_column_family_is_not_fresh() {
+        let dir = TempDir::new().unwrap();
+        drop(create(dir.path()));
+        tamper(dir.path(), |db| {
+            version_remove(db);
+            for n in [META_FORMAT_KEY, META_K_ID_KEY, META_POLICY_KEY] {
+                meta_remove(db, n);
+            }
+            let cf = db.column_family(DEFAULT_CF).unwrap();
+            db.insert(&cf, &[1; 40], b"").unwrap();
+        });
+        assert_refused(dir.path(), "leftover default column family data");
+    }
+
+    #[test]
+    fn creation_writes_meta_and_version_in_one_commit() {
+        // load_or_create_vault_state runs before `setup`, which would otherwise
+        // write the version itself: after it alone the version must be there.
+        let dir = TempDir::new().unwrap();
+        let db = Db::open_read_write_with_vault(
+            dir.path(),
+            RocksDbStorage::column_families_with_vault(),
+            RocksDbStorageOptions::default().into(),
+            VaultOptions {
+                key: key(1),
+                vault_column_families: vec![VAULT_TERMS_CF, VAULT_META_CF],
+            },
+        )
+        .unwrap();
+        RocksDbStorage::load_or_create_vault_state(&db, Some(&policy())).unwrap();
+        let default = db.column_family(DEFAULT_CF).unwrap();
+        assert!(db.get(&default, b"oxversion").unwrap().is_some());
+        let meta = db.column_family(VAULT_META_CF).unwrap();
+        assert_eq!(db.snapshot().len(&meta).unwrap(), 3);
+    }
+
+    #[test]
+    fn read_only_open_of_an_empty_vault_store_is_refused_and_creates_nothing() {
+        let dir = TempDir::new().unwrap();
+        drop(create(dir.path()));
+        tamper(dir.path(), |db| {
+            version_remove(db);
+            for n in [META_FORMAT_KEY, META_K_ID_KEY, META_POLICY_KEY] {
+                meta_remove(db, n);
+            }
+        });
+        rejected(open_ro(dir.path(), 1), "ro on empty vault store");
+        tamper(dir.path(), |db| {
+            assert_eq!(meta_get(db, META_K_ID_KEY), None)
+        });
+    }
+
+    #[test]
     fn existing_store_with_plain_data_but_no_meta_is_refused() {
         // a vault DB whose meta vanished while quads exist must not be re-keyed
         let dir = TempDir::new().unwrap();
