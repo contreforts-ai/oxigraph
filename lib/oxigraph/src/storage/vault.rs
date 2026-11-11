@@ -110,34 +110,7 @@ impl VaultPolicy {
         }
         out
     }
-}
 
-/// Keys of the `vault_meta` column family. Exactly these three records exist.
-pub const META_FORMAT_KEY: &[u8] = b"format";
-pub const META_K_ID_KEY: &[u8] = b"k_id";
-pub const META_POLICY_KEY: &[u8] = b"policy";
-/// Number of records of `vault_meta`; any other count is refused.
-pub const META_RECORD_COUNT: usize = 3;
-
-/// The `format` record: on-disk vault format, term id algorithm, `vault_terms`
-/// record version and padding block. Compared byte for byte: any difference
-/// is an unknown format and is refused.
-pub const FORMAT_RECORD: &[u8] = b"format=1\nid_alg=hmac-sha256-128\nrecord=1\npad=32\n";
-
-fn corrupt_meta(msg: &str) -> StorageError {
-    CorruptionError::msg(format!("Invalid vault_meta: {msg}")).into()
-}
-
-/// Fails closed unless `record` is exactly the format this build writes.
-pub fn check_format_record(record: &[u8]) -> Result<(), StorageError> {
-    if record == FORMAT_RECORD {
-        Ok(())
-    } else {
-        Err(corrupt_meta("unknown or unsupported vault format record"))
-    }
-}
-
-impl VaultPolicy {
     /// Strict inverse of [`Self::to_canonical_bytes`]: rejects unknown
     /// versions, reserved flag bits, truncation, trailing bytes, non UTF-8,
     /// unsorted or duplicate entries and non canonical varints.
@@ -148,11 +121,13 @@ impl VaultPolicy {
 
     fn decode_canonical(bytes: &[u8]) -> Result<Self, StorageError> {
         let mut buf = bytes;
-        let header = read_bytes(&mut buf, 2)?;
-        if header[0] != POLICY_VERSION {
+        let &[version, flags] = read_bytes(&mut buf, 2)? else {
+            return Err(corrupt("truncated"));
+        };
+        if version != POLICY_VERSION {
             return Err(corrupt("unknown policy version"));
         }
-        if header[1] & !0b11 != 0 {
+        if flags & !0b11 != 0 {
             return Err(corrupt("reserved policy flags are set"));
         }
         let mut sets = [BTreeSet::new(), BTreeSet::new()];
@@ -181,9 +156,34 @@ impl VaultPolicy {
         Ok(Self {
             graphs,
             graph_prefixes,
-            default_graph: header[1] & 1 != 0,
-            blank_node_graphs: header[1] & 2 != 0,
+            default_graph: flags & 1 != 0,
+            blank_node_graphs: flags & 2 != 0,
         })
+    }
+}
+
+/// Keys of the `vault_meta` column family. Exactly these three records exist.
+pub const META_FORMAT_KEY: &[u8] = b"format";
+pub const META_K_ID_KEY: &[u8] = b"k_id";
+pub const META_POLICY_KEY: &[u8] = b"policy";
+/// Number of records of `vault_meta`; any other count is refused.
+pub const META_RECORD_COUNT: usize = 3;
+
+/// The `format` record: on-disk vault format, term id algorithm, `vault_terms`
+/// record version and padding block. Compared byte for byte: any difference
+/// is an unknown format and is refused.
+pub const FORMAT_RECORD: &[u8] = b"format=1\nid_alg=hmac-sha256-128\nrecord=1\npad=32\n";
+
+fn corrupt_meta(msg: &str) -> StorageError {
+    CorruptionError::msg(format!("Invalid vault_meta: {msg}")).into()
+}
+
+/// Fails closed unless `record` is exactly the format this build writes.
+pub fn check_format_record(record: &[u8]) -> Result<(), StorageError> {
+    if record == FORMAT_RECORD {
+        Ok(())
+    } else {
+        Err(corrupt_meta("unknown or unsupported vault format record"))
     }
 }
 

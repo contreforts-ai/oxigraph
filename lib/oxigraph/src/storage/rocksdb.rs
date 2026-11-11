@@ -156,7 +156,7 @@ impl RocksDbStorage {
         path: &Path,
         options: RocksDbStorageOptions,
         key: VaultKey,
-        policy: VaultPolicy,
+        policy: &VaultPolicy,
     ) -> Result<Self, StorageError> {
         let db = Db::open_read_write_with_vault(
             path,
@@ -167,7 +167,7 @@ impl RocksDbStorage {
                 vault_column_families: vec![VAULT_TERMS_CF, VAULT_META_CF],
             },
         )?;
-        let vault = Self::load_or_create_vault_state(&db, Some(&policy))?;
+        let vault = Self::load_or_create_vault_state(&db, Some(policy))?;
         Self::setup_with(db, Some(Arc::new(vault)))
     }
 
@@ -2055,7 +2055,7 @@ mod tests {
             path.as_ref(),
             RocksDbStorageOptions::default(),
             vault_key(),
-            VaultPolicy::default(),
+            &VaultPolicy::default(),
         )?;
         for name in [VAULT_TERMS_CF, VAULT_META_CF] {
             assert!(storage.db.column_family(name)?.is_sealed(), "{name}");
@@ -2094,7 +2094,7 @@ mod tests {
                 path.as_ref(),
                 RocksDbStorageOptions::default(),
                 vault_key(),
-                VaultPolicy::default(),
+                &VaultPolicy::default(),
             )?;
             // The vault column families exist, and stay empty: only plain quads are loaded.
             let vault_terms = storage.db.column_family(VAULT_TERMS_CF)?;
@@ -2155,12 +2155,12 @@ mod vault_open_tests {
     }
 
     fn create(path: &Path) -> RocksDbStorage {
-        RocksDbStorage::open_with_vault(path, RocksDbStorageOptions::default(), key(1), policy())
+        RocksDbStorage::open_with_vault(path, RocksDbStorageOptions::default(), key(1), &policy())
             .unwrap()
     }
 
     fn open_rw(path: &Path, k: u8, p: VaultPolicy) -> Result<RocksDbStorage, StorageError> {
-        RocksDbStorage::open_with_vault(path, RocksDbStorageOptions::default(), key(k), p)
+        RocksDbStorage::open_with_vault(path, RocksDbStorageOptions::default(), key(k), &p)
     }
 
     fn open_ro(path: &Path, k: u8) -> Result<RocksDbStorage, StorageError> {
