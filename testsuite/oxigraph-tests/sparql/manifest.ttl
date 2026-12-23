@@ -24,9 +24,14 @@
     :values_in_filter_not_exists
     :subquery_in_filter_not_exists
     :cmp_langString
+    :eq_dirLangString
     :nested_path
     :nested_expression
     :order_terms
+    :order_mixed_literals
+    :order_numeric_values
+    :order_durations
+    :cast_string_whitespace
     :nested_anonymous
     :unbound_variable_in_subquery
     :one_or_more_shared
@@ -41,7 +46,18 @@
     :ask_join_error_right
     :duplicated_values_var
     :order_by_rand
+    :delete_insert_solution_order
+    :if_condition_ebv_error
+    :arithmetic_left_associative
+    :arithmetic_signed_literal
+    :implicit_grouping_on_empty
+    :boolean_comparison
     ) .
+
+:eq_dirLangString rdf:type mf:QueryEvaluationTest ;
+    mf:name "Directional language literal equality compares value, language and direction" ;
+    mf:action [ qt:query <eq_dirLangString.rq> ; qt:data <eq_dirLangString.ttl> ] ;
+    mf:result <true.srx> .
 
 :small_unicode_escape_with_multibytes_char rdf:type mf:NegativeSyntaxTest ;
     mf:name "Multibytes character at the end of a unicode escape sequence" ;
@@ -128,6 +144,21 @@
     mf:action [ qt:query <order_terms.rq> ] ;
     mf:result <order_terms.ttl> .
 
+:order_mixed_literals rdf:type mf:QueryEvaluationTest ;
+    mf:name "ORDER BY compares mixed literals transitively" ;
+    mf:action [ qt:query <order_mixed_literals.rq> ] ;
+    mf:result <order_mixed_literals.ttl> .
+
+:order_numeric_values rdf:type mf:QueryEvaluationTest ;
+    mf:name "ORDER BY compares numeric values exactly across datatypes" ;
+    mf:action [ qt:query <order_numeric_values.rq> ] ;
+    mf:result <order_numeric_values.ttl> .
+
+:order_durations rdf:type mf:QueryEvaluationTest ;
+    mf:name "ORDER BY compares durations by calendar arithmetic" ;
+    mf:action [ qt:query <order_durations.rq> ] ;
+    mf:result <order_durations.ttl> .
+
 :nested_anonymous rdf:type mf:QueryEvaluationTest ;
     mf:name "Nested anonymous" ;
     mf:action
@@ -202,3 +233,41 @@
     mf:name "ORDER BY RAND() do not panic" ;
     mf:action [ qt:query <order_by_rand.rq> ] ;
     mf:result  <order_by_rand.srx> .
+
+:delete_insert_solution_order rdf:type mf:UpdateEvaluationTest ;
+    mf:name "DELETE/INSERT applies all deletes before all inserts" ;
+    mf:action [
+        ut:request <delete_insert_solution_order.ru> ;
+        ut:data <delete_insert_solution_order_input.ttl>
+    ] ;
+    mf:result [ ut:data <delete_insert_solution_order_result.ttl> ] .
+
+:if_condition_ebv_error rdf:type mf:QueryEvaluationTest ;
+    mf:name "IF condition EBV errors leave the result unbound" ;
+    mf:action [ qt:query <if_condition_ebv_error.rq> ] ;
+    mf:result <true.srx> .
+
+:arithmetic_left_associative rdf:type mf:QueryEvaluationTest ;
+    mf:name "Chains of '+', '-', '*' and '/' associate to the left" ;
+    mf:action [ qt:query <arithmetic_left_associative.rq> ] ;
+    mf:result  <true.srx> .
+
+:arithmetic_signed_literal rdf:type mf:QueryEvaluationTest ;
+    mf:name "A signed numeric literal after an operand is added to the result of the following '*' and '/' operations" ;
+    mf:action [ qt:query <arithmetic_signed_literal.rq> ] ;
+    mf:result  <true.srx> .
+
+:implicit_grouping_on_empty rdf:type mf:QueryEvaluationTest ;
+    mf:name "Implicit aggregation on empty input still produces a row" ;
+    mf:action [ qt:query <implicit_grouping_on_empty.rq> ] ;
+    mf:result <true.srx> .
+
+:boolean_comparison rdf:type mf:QueryEvaluationTest ;
+    mf:name "Ordered comparisons between xsd:boolean values (op:boolean-less-than and op:boolean-greater-than)" ;
+    mf:action [ qt:query <boolean_comparison.rq> ] ;
+    mf:result <true.srx> .
+
+:cast_string_whitespace rdf:type mf:QueryEvaluationTest ;
+    mf:name "Casting a string ignores leading and trailing whitespace" ;
+    mf:action [ qt:query <cast_string_whitespace.rq> ] ;
+    mf:result <cast_string_whitespace.srx> .

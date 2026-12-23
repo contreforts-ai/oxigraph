@@ -5,6 +5,7 @@ use crate::type_inference::{
     VariableType, VariableTypes, infer_expression_type, infer_graph_pattern_types,
 };
 use oxrdf::Variable;
+use oxrdf::vocab::rdf;
 use spargebra::algebra::PropertyPathExpression;
 use spargebra::term::{GroundTermPattern, NamedNodePattern};
 use std::cmp::{max, min};
@@ -451,7 +452,29 @@ impl Optimizer {
                 GraphPattern::reduced(Self::push_filters(*inner, filters, input_types))
             }
             GraphPattern::Project { inner, variables } => {
-                GraphPattern::project(Self::push_filters(*inner, filters, input_types), variables)
+                let mut inner_filters = Vec::new();
+                let mut final_filters = Vec::new();
+                for filter in filters {
+                    if filter
+                        .used_variables()
+                        .into_iter()
+                        .all(|variable| variables.contains(variable))
+                    {
+                        inner_filters.push(filter);
+                    } else {
+                        // Variables not projected by a subquery are not in scope outside of it.
+                        // Pushing such a filter would make the subquery's hidden bindings visible
+                        // to the filter, in particular for correlated EXISTS expressions.
+                        final_filters.push(filter);
+                    }
+                }
+                GraphPattern::filter(
+                    GraphPattern::project(
+                        Self::push_filters(*inner, inner_filters, input_types),
+                        variables,
+                    ),
+                    Expression::and_all(final_filters),
+                )
             }
             GraphPattern::OrderBy { inner, expression } => {
                 GraphPattern::order_by(Self::push_filters(*inner, filters, input_types), expression)
@@ -491,7 +514,7 @@ impl Optimizer {
                         todo.push(*right);
                         todo.push(*left);
                     } else {
-                        to_reorder.push(e);
+                        to_reorder.push(Self::reorder_joins(e, input_types));
                     }
                 }
 
@@ -636,24 +659,46 @@ impl Optimizer {
             } => {
                 let left = Self::reorder_joins(*left, input_types);
                 let left_types = infer_graph_pattern_types(&left, input_types.clone());
-                let right = Self::reorder_joins(*right, input_types);
-                let right_types = infer_graph_pattern_types(&right, input_types.clone());
                 #[cfg(feature = "sep-0006")]
                 {
-                    if is_fit_for_for_loop_join(&right, input_types, &left_types)
-                        && has_common_variables(&left_types, &right_types, input_types)
-                    {
-                        return GraphPattern::lateral(
-                            left,
-                            GraphPattern::left_join(
-                                GraphPattern::empty_singleton(),
-                                right,
-                                expression,
-                                LeftJoinAlgorithm::HashBuildRightProbeLeft { keys: Vec::new() },
-                            ),
-                        );
+                    let initial_right_types =
+                        infer_graph_pattern_types(&right, input_types.clone());
+                    if has_common_variables(&left_types, &initial_right_types, input_types) {
+                        let lateral_cost = estimate_graph_pattern_size(&left, input_types)
+                            .saturating_mul(estimate_graph_pattern_size(&right, &left_types));
+                        let keys =
+                            join_key_variables(&left_types, &initial_right_types, input_types);
+                        let join_cost = estimate_graph_pattern_size(&left, input_types)
+                            .saturating_mul(estimate_graph_pattern_size(&right, input_types))
+                            .saturating_div(
+                                1_000_usize.saturating_pow(keys.len().try_into().unwrap()),
+                            );
+
+                        if lateral_cost <= join_cost.saturating_mul(100) {
+                            let right_for_lateral =
+                                Self::reorder_joins((*right).clone(), &left_types);
+                            if is_fit_for_for_loop_join(
+                                &right_for_lateral,
+                                input_types,
+                                &left_types,
+                            ) {
+                                return GraphPattern::lateral(
+                                    left,
+                                    GraphPattern::left_join(
+                                        GraphPattern::empty_singleton(),
+                                        right_for_lateral,
+                                        expression,
+                                        LeftJoinAlgorithm::HashBuildRightProbeLeft {
+                                            keys: Vec::new(),
+                                        },
+                                    ),
+                                );
+                            }
+                        }
                     }
                 }
+                let right = Self::reorder_joins(*right, input_types);
+                let right_types = infer_graph_pattern_types(&right, input_types.clone());
                 GraphPattern::left_join(
                     left,
                     right,
@@ -755,12 +800,16 @@ fn is_fit_for_for_loop_join(
 
             // It is not ok to transform into for loop join if right binds a variable also bound by the entry part of the for loop join
             let mut left_types = infer_graph_pattern_types(left, global_input_types.clone());
+            // Keep the global input types for expressions such as BIND(?input AS ?output).
+            // Only check variables used by right: other global input bindings pass through unchanged.
             let right_types = infer_graph_pattern_types(right, global_input_types.clone());
-            if right_types.iter().any(|(variable, t)| {
-                *t != VariableType::UNDEF
+            let mut has_conflicting_variable = false;
+            right.lookup_used_variables(&mut |variable| {
+                has_conflicting_variable |= right_types.get(variable) != VariableType::UNDEF
                     && left_types.get(variable).undef
-                    && entry_types.get(variable) != VariableType::UNDEF
-            }) {
+                    && entry_types.get(variable) != VariableType::UNDEF;
+            });
+            if has_conflicting_variable {
                 return false;
             }
 
@@ -897,11 +946,19 @@ fn estimate_graph_pattern_size(pattern: &GraphPattern, input_types: &VariableTyp
             predicate,
             object,
             ..
-        } => estimate_triple_pattern_size(
-            is_term_pattern_bound(subject, input_types),
-            is_named_node_pattern_bound(predicate, input_types),
-            is_term_pattern_bound(object, input_types),
-        ),
+        } => {
+            let mut size = estimate_triple_pattern_size(
+                is_term_pattern_bound(subject, input_types),
+                is_named_node_pattern_bound(predicate, input_types),
+                is_term_pattern_bound(object, input_types),
+            );
+            if let NamedNodePattern::NamedNode(predicate) = predicate {
+                if *predicate == rdf::TYPE {
+                    size = size.saturating_add(1);
+                }
+            }
+            size
+        }
         GraphPattern::Path {
             subject,
             path,
@@ -968,9 +1025,9 @@ fn estimate_graph_pattern_size(pattern: &GraphPattern, input_types: &VariableTyp
             start,
             length,
         } => {
-            let inner = estimate_graph_pattern_size(inner, input_types);
+            let inner = estimate_graph_pattern_size(inner, input_types).saturating_sub(*start);
             if let Some(length) = length {
-                min(inner, *length - *start)
+                min(inner, *length)
             } else {
                 inner
             }
@@ -992,6 +1049,7 @@ fn estimate_join_cost(
         }
     }
 }
+
 fn estimate_lateral_cost(
     left: &GraphPattern,
     left_types: &VariableTypes,
@@ -1011,11 +1069,11 @@ fn estimate_triple_pattern_size(
         (true, true, true) => 1,
         (true, true, false) => 10,
         (true, false, true) => 2,
-        (false, true, true) => 10_000,
+        (false, true, true) => 1_000,
         (true, false, false) => 100,
         (false, false, false) => 1_000_000_000,
         (false, true, false) => 1_000_000,
-        (false, false, true) => 100_000,
+        (false, false, true) => 10_000,
     }
 }
 
