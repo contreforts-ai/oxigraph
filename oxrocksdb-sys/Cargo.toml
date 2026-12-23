@@ -1,6 +1,6 @@
 [package]
 name = "oxrocksdb-sys"
-version.workspace = true
+version = "0.5.13"
 authors.workspace = true
 license = "GPL-2.0-only OR Apache-2.0"
 repository = "https://github.com/oxigraph/oxigraph/tree/main/oxrocksdb-sys"
@@ -19,3 +19,5 @@ pkg-config = ["dep:pkg-config"]
 bindgen.workspace = true
 cc = { workspace = true, features = ["parallel"] }
 pkg-config = { workspace = true, optional = true }
+
+[lints]
