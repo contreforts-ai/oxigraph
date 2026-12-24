@@ -3268,10 +3268,12 @@ mod vault_write_tests {
                             .chars()
                             .flat_map(|c| ids["spog".find(c).unwrap()].clone())
                             .collect::<Vec<_>>();
+                        let key = s.vault_hasher().unwrap().entry_key(cf, &key);
                         assert_eq!(entries(s, cf), [(key, Vec::new())], "{cf}");
                     }
                 }
                 let [.., g] = ids(s, &named);
+                let g = s.vault_hasher().unwrap().entry_key("vault_graphs", &g);
                 assert_eq!(entries(s, "vault_graphs"), [(g, Vec::new())]);
             },
         );
@@ -3313,7 +3315,10 @@ mod vault_write_tests {
             },
             |s| {
                 let id = s.vault_hasher().unwrap().id(&SECRET.into());
-                assert_eq!(keys(s, "vault_graphs"), BTreeSet::from([id.0.to_vec()]));
+                assert_eq!(
+                    keys(s, "vault_graphs"),
+                    BTreeSet::from([s.vault_hasher().unwrap().entry_key("vault_graphs", &id.0)])
+                );
                 assert_eq!(keys(s, VAULT_TERMS_CF), BTreeSet::from([id.0.to_vec()]));
                 assert_eq!(
                     keys(s, GRAPHS_CF),
@@ -3443,7 +3448,7 @@ mod vault_write_tests {
         let mut t = storage.start_transaction().unwrap();
         for cf in VAULT_PLAIN_CFS {
             let cf = storage.db.column_family(cf).unwrap();
-            t.transaction.insert_empty(&cf, &[u8::MAX; 64]);
+            t.transaction.insert_empty(&cf, &[u8::MAX; 80]);
         }
         t.commit().unwrap();
         let mut t = storage.start_transaction().unwrap();

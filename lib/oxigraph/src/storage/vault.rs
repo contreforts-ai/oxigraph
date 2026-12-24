@@ -1039,7 +1039,7 @@ mod tests {
     fn format_record_is_pinned_and_checked_exactly() {
         assert_eq!(
             FORMAT_RECORD,
-            b"format=1\nid_alg=hmac-sha256-128\nrecord=1\npad=32\n"
+            b"format=1\nid_alg=hmac-sha256-128\nrecord=1\npad=32\nentry_tag=hmac-sha256-128\nchecksum=none\n"
         );
         assert!(check_format_record(FORMAT_RECORD).is_ok());
         assert!(check_format_record(b"").is_err());
@@ -1063,5 +1063,42 @@ mod tests {
     fn format_record_matches_the_record_constants() {
         assert_eq!(RECORD_BLOCK, 32);
         assert_eq!(RECORD_VERSION, 1);
+    }
+
+    #[test]
+    fn entry_key_is_the_ids_then_a_keyed_tag() {
+        let ids = [3_u8; 48];
+        let key = VaultHasher::new(K1).entry_key("vault_dspo", &ids);
+        let mut mac = Hmac::<Sha256>::new_from_slice(&K1).unwrap();
+        mac.update(b"oxigraph-vault-entry-v1\0\x0avault_dspo");
+        mac.update(&ids);
+        assert_eq!(key[..48], ids);
+        assert_eq!(key[48..], mac.finalize().into_bytes()[..16]);
+    }
+
+    #[test]
+    fn entry_check_rejects_every_alteration() {
+        let hasher = VaultHasher::new(K1);
+        let ids = (0..64).collect::<Vec<u8>>();
+        let key = hasher.entry_key("vault_spog", &ids);
+        assert_eq!(hasher.check_entry("vault_spog", &key).unwrap(), ids);
+        for i in 0..key.len() {
+            let mut altered = key.clone();
+            altered[i] ^= 1;
+            assert!(hasher.check_entry("vault_spog", &altered).is_err(), "{i}");
+        }
+        assert!(hasher.check_entry("vault_posg", &key).is_err(), "moved");
+        assert!(
+            VaultHasher::new(K2)
+                .check_entry("vault_spog", &key)
+                .is_err(),
+            "other store"
+        );
+        for len in [0, 15, 16, 64, 79] {
+            assert!(hasher.check_entry("vault_spog", &key[..len]).is_err());
+        }
+        let mut longer = key;
+        longer.push(0);
+        assert!(hasher.check_entry("vault_spog", &longer).is_err());
     }
 }
