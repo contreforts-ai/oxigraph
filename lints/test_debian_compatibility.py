@@ -12,8 +12,6 @@ ALLOWED_MISSING_PACKAGES = {
     "geo",
     "wkt",
     "quick-xml",
-    "getrandom",
-    "rand",
     "oxnative",  # optional pure-Rust storage backend, a git dependency
 }
 

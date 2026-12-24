@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: taiki-e/install-action@v2
         with: { tool: taplo }
-      - run: taplo check --default-schema-catalogs
+      - run: taplo check
 
   clippy:
     runs-on: ubuntu-latest
@@ -372,7 +372,7 @@ jobs:
       - run: rustup toolchain install nightly
       - uses: astral-sh/setup-uv@v7
         with:
-          python-version: "3.8"
+          python-version: "3.9"
       - run: rm Cargo.lock && cargo +nightly update -Z direct-minimal-versions
       - run: uv run --locked -m unittest
         working-directory: ./python/tests
@@ -511,7 +511,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with: { tool: cargo-codspeed }
       - run: cargo codspeed build ${{ matrix.build_args }}
-      - uses: CodSpeedHQ/action@v4
+      - uses: CodSpeedHQ/action@v5
         with:
           run: cargo codspeed run
           mode: simulation

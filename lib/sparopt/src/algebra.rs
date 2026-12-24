@@ -124,9 +124,9 @@ impl Expression {
     }
 
     pub fn equal(left: Self, right: Self) -> Self {
+        // TODO: simplify equality when both operands are literal taking care of fun stuff like NaN != NaN
         match (left, right) {
             (Self::NamedNode(left), Self::NamedNode(right)) => (left == right).into(),
-            (Self::Literal(left), Self::Literal(right)) if left == right => true.into(),
             (left, right) => {
                 let (left, right) = order_pair(left, right);
                 Self::Equal(Box::new(left), Box::new(right))
@@ -584,8 +584,7 @@ impl Add for Expression {
     type Output = Self;
 
     fn add(self, rhs: Self) -> Self {
-        let (left, right) = order_pair(self, rhs);
-        Self::Add(Box::new(left), Box::new(right))
+        Self::Add(Box::new(self), Box::new(rhs))
     }
 }
 
@@ -772,7 +771,12 @@ impl GraphPattern {
         if left.is_empty() || right.is_empty() {
             return Self::empty();
         }
-        if left.is_empty_singleton() {
+        if left.is_empty_singleton()
+            && !matches!(
+                &right,
+                Self::LeftJoin { left, .. } if left.is_empty_singleton()
+            )
+        {
             return right;
         }
         if right.is_empty_singleton() {
@@ -989,7 +993,7 @@ impl GraphPattern {
         variables: Vec<Variable>,
         aggregates: Vec<(Variable, AggregateExpression)>,
     ) -> Self {
-        if inner.is_empty() {
+        if inner.is_empty() && !variables.is_empty() {
             return Self::empty();
         }
         Self::Group {

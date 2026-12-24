@@ -1294,10 +1294,12 @@ impl RocksDbStorageReadableTransaction<'_> {
     }
 
     pub fn clear_all_named_graphs(&mut self) -> Result<(), StorageError> {
+        let mut offset = 0;
         loop {
             let graph_names = self
                 .reader()
                 .named_graphs()
+                .skip(offset)
                 .take(BATCH_SIZE)
                 .collect::<Result<Vec<_>, _>>()?;
             for graph_name in &graph_names {
@@ -1306,6 +1308,7 @@ impl RocksDbStorageReadableTransaction<'_> {
             if graph_names.len() < BATCH_SIZE {
                 return Ok(());
             }
+            offset += BATCH_SIZE;
         }
     }
 
@@ -1371,12 +1374,10 @@ pub struct RocksDbStorageBulkLoader<'a> {
 impl Drop for RocksDbStorageBulkLoader<'_> {
     fn drop(&mut self) {
         self.cancellation_token.cancel();
-        // We wait for threads
+        // Wait for all workers so no files can be created after cleanup.
         while let Some(thread) = self.threads.pop_front() {
-            if thread.is_finished() {
-                if let Ok(Ok(files)) = thread.join() {
-                    self.sst_files.extend(files);
-                }
+            if let Ok(Ok(files)) = thread.join() {
+                self.sst_files.extend(files);
             }
         }
         // We clean the created files

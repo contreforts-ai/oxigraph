@@ -85,13 +85,15 @@ pub fn infer_graph_pattern_types(
             types
         }
         GraphPattern::Filter { inner, .. } => infer_graph_pattern_types(inner, types),
-        GraphPattern::Project { inner, variables } => VariableTypes {
-            inner: infer_graph_pattern_types(inner, types)
-                .inner
-                .into_iter()
-                .filter(|(v, _)| variables.contains(v))
-                .collect(),
-        },
+        GraphPattern::Project { inner, variables } => {
+            // Only the projected variables are given to the sub-query and the input bindings are kept
+            for (v, t) in infer_graph_pattern_types(inner, types.restricted_to(variables)).inner {
+                if variables.contains(&v) {
+                    types.intersect_variable_with(v, t);
+                }
+            }
+            types
+        }
         GraphPattern::Distinct { inner }
         | GraphPattern::Reduced { inner }
         | GraphPattern::OrderBy { inner, .. }
@@ -107,7 +109,11 @@ pub fn infer_graph_pattern_types(
                     .inner
                     .into_iter()
                     .filter(|(v, _)| variables.contains(v))
-                    .chain(aggregates.iter().map(|(v, _)| (v.clone(), VariableType::ANY))) //TODO: guess from aggregate
+                    .chain(
+                        aggregates
+                            .iter()
+                            .map(|(v, _)| (v.clone(), VariableType::ANY)),
+                    ) // TODO: guess from aggregate
                     .collect(),
             }
         }
@@ -276,7 +282,10 @@ pub fn infer_expression_type(expression: &Expression, types: &VariableTypes) -> 
             }
         }
         Expression::If(_, then, els) => {
-            infer_expression_type(then, types) | infer_expression_type(els, types)
+            // Computing the condition's effective boolean value can also fail.
+            infer_expression_type(then, types)
+                | infer_expression_type(els, types)
+                | VariableType::UNDEF
         }
         Expression::Coalesce(inner) => {
             let mut t = VariableType::UNDEF;
@@ -317,6 +326,18 @@ impl VariableTypes {
 
     pub fn iter(&self) -> impl Iterator<Item = (&Variable, &VariableType)> {
         self.inner.iter()
+    }
+
+    /// Only keeps the given variables, like a projection does
+    pub fn restricted_to(&self, variables: &[Variable]) -> Self {
+        Self {
+            inner: self
+                .inner
+                .iter()
+                .filter(|(v, _)| variables.contains(v))
+                .map(|(v, t)| (v.clone(), *t))
+                .collect(),
+        }
     }
 
     pub fn intersect_with(&mut self, other: Self) {

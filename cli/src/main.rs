@@ -18,7 +18,7 @@ use oxigraph::model::{
 };
 use oxigraph::sparql::results::{QueryResultsFormat, QueryResultsSerializer};
 use oxigraph::sparql::{CancellationToken, QueryResults, SparqlEvaluator};
-use oxigraph::store::{BulkLoader, LoaderError, Store};
+use oxigraph::store::{BulkLoader, LoaderError, Store, Transaction};
 use oxiri::Iri;
 use rand::random;
 use rayon_core::ThreadPoolBuilder;
@@ -26,8 +26,7 @@ use rayon_core::ThreadPoolBuilder;
 use spargeo::GEOSPARQL_EXTENSION_FUNCTIONS;
 use std::cell::RefCell;
 use std::cmp::{max, min};
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "linux")]
 use std::env;
 use std::ffi::OsStr;
@@ -39,6 +38,7 @@ use std::os::unix::net::UnixDatagram;
 use std::path::Path;
 use std::rc::Rc;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::available_parallelism;
 use std::time::{Duration, Instant};
 use std::{fmt, fs, str, thread};
@@ -157,6 +157,7 @@ pub fn main() -> anyhow::Result<()> {
                 )?;
                 loader.commit()?;
             } else {
+                let has_error = AtomicBool::new(false);
                 ThreadPoolBuilder::new()
                     .num_threads(max(1, available_parallelism()?.get() / 2))
                     .thread_name(|i| format!("Oxigraph bulk loader thread {i}"))
@@ -166,6 +167,7 @@ pub fn main() -> anyhow::Result<()> {
                             let store = store.clone();
                             let graph = graph.clone();
                             let base = base.clone();
+                            let worker_has_error = &has_error;
                             s.spawn(move |_| {
                                 let f = file.clone();
                                 let start = Instant::now();
@@ -196,6 +198,7 @@ pub fn main() -> anyhow::Result<()> {
                                                     file.display(),
                                                     error
                                                 );
+                                                worker_has_error.store(true, Ordering::Relaxed);
                                                 return;
                                             }
                                         };
@@ -227,14 +230,18 @@ pub fn main() -> anyhow::Result<()> {
                                         "Error while loading file {}: {}",
                                         file.display(),
                                         error
-                                    )
-                                    // TODO: hard fail
+                                    );
+                                    worker_has_error.store(true, Ordering::Relaxed);
                                 } else if let Err(e) = loader.commit() {
-                                    eprintln!("Failed to save triples: {e}")
+                                    eprintln!("Failed to save triples: {e}");
+                                    worker_has_error.store(true, Ordering::Relaxed);
                                 }
                             })
                         }
                     });
+                if has_error.into_inner() {
+                    bail!("One or more files failed to load");
+                }
             }
             eprintln!(
                 "If you plan to run a read-heavy workload, consider running `oxigraph optimize -l {}` before",
@@ -869,7 +876,7 @@ fn handle_request(
                 configure_and_evaluate_sparql_query(
                     &store,
                     sparql_evaluator,
-                    url_query_parameters(request),
+                    RequestParams::from_request_url(request),
                     None,
                     request,
                     union_default_graph,
@@ -894,7 +901,7 @@ fn handle_request(
                 configure_and_evaluate_sparql_query(
                     &store,
                     sparql_evaluator,
-                    url_query_parameters(request),
+                    RequestParams::from_request_url(request),
                     Some(body),
                     request,
                     union_default_graph,
@@ -904,7 +911,7 @@ fn handle_request(
                 configure_and_evaluate_sparql_query(
                     &store,
                     sparql_evaluator,
-                    url_query_and_body_parameters(request)?,
+                    RequestParams::from_request_url_and_body(request)?,
                     None,
                     request,
                     union_default_graph,
@@ -937,7 +944,7 @@ fn handle_request(
                 let body = limited_string_body(request)?;
                 configure_and_evaluate_sparql_update(
                     &store,
-                    url_query_parameters(request),
+                    RequestParams::from_request_url(request),
                     Some(body),
                     request,
                     union_default_graph,
@@ -945,7 +952,7 @@ fn handle_request(
             } else if content_type == "application/x-www-form-urlencoded" {
                 configure_and_evaluate_sparql_update(
                     &store,
-                    url_query_and_body_parameters(request)?,
+                    RequestParams::from_request_url_and_body(request)?,
                     None,
                     request,
                     union_default_graph,
@@ -959,7 +966,7 @@ fn handle_request(
                 configure_and_evaluate_sparql_query(
                     &store,
                     sparql_evaluator,
-                    url_query_parameters(request),
+                    RequestParams::from_request_url(request),
                     None,
                     request,
                     union_default_graph,
@@ -985,7 +992,7 @@ fn handle_request(
                 configure_and_evaluate_sparql_query(
                     &store,
                     sparql_evaluator,
-                    url_query_parameters(request),
+                    RequestParams::from_request_url(request),
                     Some(body),
                     request,
                     union_default_graph,
@@ -998,14 +1005,14 @@ fn handle_request(
                 let body = limited_string_body(request)?;
                 configure_and_evaluate_sparql_update(
                     &store,
-                    url_query_parameters(request),
+                    RequestParams::from_request_url(request),
                     Some(body),
                     request,
                     union_default_graph,
                 )
             } else if content_type == "application/x-www-form-urlencoded" {
-                let args = url_query_and_body_parameters(request)?;
-                match (args.contains_key("query"), args.contains_key("update")) {
+                let args = RequestParams::from_request_url_and_body(request)?;
+                match (args.contains("query"), args.contains("update")) {
                     (true, true) => Err(bad_request(
                         "Both 'query' and 'update' cannot be set at the same time",
                     )),
@@ -1103,29 +1110,36 @@ fn handle_request(
             if let Some(target) = store_target(request)? {
                 let format = RdfFormat::from_media_type(&content_type)
                     .ok_or_else(|| unsupported_media_type(&content_type))?;
-                let new = !match &target {
+                let mut transaction = store.start_transaction().map_err(internal_server_error)?;
+                let new = match &target {
                     NamedGraphName::NamedNode(target) => {
-                        if store
+                        if transaction
                             .contains_named_graph(target)
                             .map_err(internal_server_error)?
                         {
-                            store.clear_graph(target).map_err(internal_server_error)?;
-                            true
-                        } else {
-                            store
-                                .insert_named_graph(target)
+                            transaction
+                                .clear_graph(target)
                                 .map_err(internal_server_error)?;
                             false
+                        } else {
+                            transaction.insert_named_graph(target);
+                            true
                         }
                     }
                     NamedGraphName::DefaultGraph => {
-                        store
+                        transaction
                             .clear_graph(GraphNameRef::DefaultGraph)
                             .map_err(internal_server_error)?;
-                        true
+                        false
                     }
                 };
-                web_load_graph(&store, request, format, &GraphName::from(target))?;
+                web_load_graph(
+                    &store,
+                    request,
+                    format,
+                    &GraphName::from(target),
+                    Some(transaction),
+                )?;
                 Response::builder()
                     .status(if new {
                         StatusCode::CREATED
@@ -1137,8 +1151,9 @@ fn handle_request(
             } else {
                 let format = RdfFormat::from_media_type(&content_type)
                     .ok_or_else(|| unsupported_media_type(&content_type))?;
-                store.clear().map_err(internal_server_error)?;
-                web_load_dataset(&store, request, format)?;
+                let mut transaction = store.start_transaction().map_err(internal_server_error)?;
+                transaction.clear().map_err(internal_server_error)?;
+                web_load_dataset(&store, request, format, Some(transaction))?;
                 Response::builder()
                     .status(StatusCode::NO_CONTENT)
                     .body(Body::empty())
@@ -1187,8 +1202,12 @@ fn handle_request(
             if let Some(target) = store_target(request)? {
                 let format = RdfFormat::from_media_type(&content_type)
                     .ok_or_else(|| unsupported_media_type(&content_type))?;
-                let new = assert_that_graph_exists(&store, &target).is_ok();
-                web_load_graph(&store, request, format, &GraphName::from(target))?;
+                let new = match assert_that_graph_exists(&store, &target) {
+                    Ok(()) => false,
+                    Err((StatusCode::NOT_FOUND, _)) => true,
+                    Err(error) => return Err(error),
+                };
+                web_load_graph(&store, request, format, &GraphName::from(target), None)?;
                 Response::builder()
                     .status(if new {
                         StatusCode::CREATED
@@ -1201,12 +1220,12 @@ fn handle_request(
                 let format = RdfFormat::from_media_type(&content_type)
                     .ok_or_else(|| unsupported_media_type(&content_type))?;
                 if format.supports_datasets() {
-                    web_load_dataset(&store, request, format)?;
+                    web_load_dataset(&store, request, format, None)?;
                     Response::builder().status(StatusCode::NO_CONTENT)
                 } else {
                     let graph =
                         resolve_with_base(request, &format!("/store/{:x}", random::<u128>()))?;
-                    web_load_graph(&store, request, format, &graph.clone().into())?;
+                    web_load_graph(&store, request, format, &graph.clone().into(), None)?;
                     Response::builder()
                         .status(StatusCode::CREATED)
                         .header(LOCATION, graph.into_string())
@@ -1258,35 +1277,66 @@ fn resolve_with_base(request: &Request<Body>, url: &str) -> Result<NamedNode, Ht
         .into())
 }
 
-fn url_has_query_parameter(request: &Request<Body>, param: &str) -> bool {
-    form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
-        .any(|(k, _)| k == param)
+struct RequestParams {
+    params: HashMap<String, Vec<String>>,
 }
 
-fn url_query_parameters(request: &Request<Body>) -> HashMap<String, String> {
-    form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect()
-}
+impl RequestParams {
+    fn from_request_url(request: &Request<Body>) -> Self {
+        Self::parse(request.uri().query().unwrap_or_default().as_bytes())
+    }
 
-fn url_query_and_body_parameters(
-    request: &mut Request<Body>,
-) -> Result<HashMap<String, String>, HttpError> {
-    let body = limited_body(request)?;
-    let mut args = url_query_parameters(request);
-    for (k, v) in form_urlencoded::parse(&body) {
-        match args.entry(k.to_string()) {
-            Entry::Occupied(_) => {
+    fn from_request_url_and_body(request: &mut Request<Body>) -> Result<Self, HttpError> {
+        let mut params = Self::from_request_url(request).params;
+        let existing_keys = params.keys().cloned().collect::<HashSet<_>>();
+        let body = limited_body(request)?;
+        for (k, v) in form_urlencoded::parse(&body) {
+            if existing_keys.contains(k.as_ref()) {
                 return Err(bad_request(format!(
                     "'{k}' cannot be set both in the body and the URL query"
                 )));
             }
-            Entry::Vacant(e) => {
-                e.insert(v.into_owned());
-            }
+            params
+                .entry(k.into_owned())
+                .or_default()
+                .push(v.into_owned());
         }
+        Ok(Self { params })
     }
-    Ok(args)
+
+    fn parse(data: &[u8]) -> Self {
+        let mut params: HashMap<_, Vec<_>> = HashMap::new();
+        for (k, v) in form_urlencoded::parse(data) {
+            params
+                .entry(k.into_owned())
+                .or_default()
+                .push(v.into_owned());
+        }
+        Self { params }
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.params.contains_key(key)
+    }
+
+    fn remove_required_exactly_once(&mut self, key: &str) -> Result<String, HttpError> {
+        self.remove_single(key)?
+            .ok_or_else(|| bad_request(format!("The URL query parameter {key} must be set")))
+    }
+
+    fn remove_single(&mut self, key: &str) -> Result<Option<String>, HttpError> {
+        let values = self.remove_all(key);
+        if values.len() > 1 {
+            return Err(bad_request(format!(
+                "The URL query parameter {key} must be set at most once"
+            )));
+        }
+        Ok(values.into_iter().next())
+    }
+
+    fn remove_all(&mut self, key: &str) -> Vec<String> {
+        self.params.remove(key).unwrap_or_default()
+    }
 }
 
 fn limited_string_body(request: &mut Request<Body>) -> Result<String, HttpError> {
@@ -1332,33 +1382,28 @@ fn limited_body(request: &mut Request<Body>) -> Result<Vec<u8>, HttpError> {
 fn configure_and_evaluate_sparql_query(
     store: &Store,
     evaluator: SparqlEvaluator,
-    args: HashMap<String, String>,
-    mut query: Option<String>,
+    mut args: RequestParams,
+    query: Option<String>,
     request: &Request<Body>,
     default_use_default_graph_as_union: bool,
     timeout: Option<Duration>,
 ) -> Result<Response<Body>, HttpError> {
-    let mut default_graph_uris = Vec::new();
-    let mut named_graph_uris = Vec::new();
-    let mut use_default_graph_as_union = false;
-    for (k, v) in args {
-        match k.as_ref() {
-            "query" => {
-                if query.is_some() {
-                    return Err(bad_request("Multiple query parameters provided"));
-                }
-                query = Some(v)
-            }
-            "default-graph-uri" => default_graph_uris.push(v),
-            "union-default-graph" => use_default_graph_as_union = true,
-            "named-graph-uri" => named_graph_uris.push(v),
-            _ => (),
-        }
-    }
+    let default_graph_uris = args.remove_all("default-graph-uri");
+    let named_graph_uris = args.remove_all("named-graph-uri");
+    let mut use_default_graph_as_union = args.contains("union-default-graph");
     if default_graph_uris.is_empty() && named_graph_uris.is_empty() {
         use_default_graph_as_union |= default_use_default_graph_as_union;
     }
-    let query = query.ok_or_else(|| bad_request("You should set the 'query' parameter"))?;
+    let query = if let Some(query) = query {
+        if args.contains("query") {
+            return Err(bad_request(
+                "The query cannot be set both in the URL query parameters and the request body",
+            ));
+        }
+        query
+    } else {
+        args.remove_required_exactly_once("query")?
+    };
     evaluate_sparql_query(
         store,
         evaluator,
@@ -1492,32 +1537,27 @@ fn default_sparql_evaluator() -> SparqlEvaluator {
 
 fn configure_and_evaluate_sparql_update(
     store: &Store,
-    args: HashMap<String, String>,
-    mut update: Option<String>,
+    mut args: RequestParams,
+    update: Option<String>,
     request: &Request<Body>,
     default_use_default_graph_as_union: bool,
 ) -> Result<Response<Body>, HttpError> {
-    let mut use_default_graph_as_union = false;
-    let mut default_graph_uris = Vec::new();
-    let mut named_graph_uris = Vec::new();
-    for (k, v) in args {
-        match k.as_ref() {
-            "update" => {
-                if update.is_some() {
-                    return Err(bad_request("Multiple update parameters provided"));
-                }
-                update = Some(v)
-            }
-            "using-graph-uri" => default_graph_uris.push(v),
-            "using-union-graph" => use_default_graph_as_union = true,
-            "using-named-graph-uri" => named_graph_uris.push(v),
-            _ => (),
-        }
-    }
+    let default_graph_uris = args.remove_all("using-graph-uri");
+    let named_graph_uris = args.remove_all("using-named-graph-uri");
+    let mut use_default_graph_as_union = args.contains("using-union-graph");
     if default_graph_uris.is_empty() && named_graph_uris.is_empty() {
         use_default_graph_as_union |= default_use_default_graph_as_union;
     }
-    let update = update.ok_or_else(|| bad_request("You should set the 'update' parameter"))?;
+    let update = if let Some(update) = update {
+        if args.contains("update") {
+            return Err(bad_request(
+                "The update cannot be set both in the URL update parameters and the request body",
+            ));
+        }
+        update
+    } else {
+        args.remove_required_exactly_once("update")?
+    };
     evaluate_sparql_update(
         store,
         &update,
@@ -1589,8 +1629,9 @@ fn evaluate_sparql_update(
 
 fn store_target(request: &Request<Body>) -> Result<Option<NamedGraphName>, HttpError> {
     if request.uri().path() == "/store" {
-        if let Some(graph) = url_query_parameters(request).remove("graph") {
-            if url_has_query_parameter(request, "default") {
+        let mut params = RequestParams::from_request_url(request);
+        if let Some(graph) = params.remove_single("graph")? {
+            if params.contains("default") {
                 Err(bad_request(
                     "Both graph and default parameters should not be set at the same time",
                 ))
@@ -1599,7 +1640,7 @@ fn store_target(request: &Request<Body>) -> Result<Option<NamedGraphName>, HttpE
                     request, &graph,
                 )?)))
             }
-        } else if url_has_query_parameter(request, "default") {
+        } else if params.contains("default") {
             Ok(Some(NamedGraphName::DefaultGraph))
         } else {
             Ok(None)
@@ -1777,7 +1818,9 @@ fn web_load_graph(
     request: &mut Request<Body>,
     format: RdfFormat,
     to_graph_name: &GraphName,
+    transaction: Option<Transaction<'_>>,
 ) -> Result<(), HttpError> {
+    let args = RequestParams::from_request_url(request);
     let base_iri = if let GraphName::NamedNode(graph_name) = to_graph_name {
         Some(graph_name.as_str())
     } else {
@@ -1786,18 +1829,26 @@ fn web_load_graph(
     let mut parser = RdfParser::from_format(format)
         .without_named_graphs()
         .with_default_graph(to_graph_name.clone());
-    if url_has_query_parameter(request, "lenient") {
+    if args.contains("lenient") {
         parser = parser.lenient();
     }
     if let Some(base_iri) = base_iri {
         parser = parser.with_base_iri(base_iri).map_err(bad_request)?;
     }
-    if url_has_query_parameter(request, "no_transaction") {
+    if args.contains("no_transaction") {
+        if let Some(transaction) = transaction {
+            transaction.commit().map_err(internal_server_error)?;
+        }
         let mut loader = web_bulk_loader(store, request);
         loader
             .load_from_reader(parser, request.body_mut())
             .map_err(loader_to_http_error)?;
         loader.commit().map_err(internal_server_error)
+    } else if let Some(mut transaction) = transaction {
+        transaction
+            .load_from_reader(parser, request.body_mut())
+            .map_err(loader_to_http_error)?;
+        transaction.commit().map_err(internal_server_error)
     } else {
         store
             .load_from_reader(parser, request.body_mut())
@@ -1809,17 +1860,27 @@ fn web_load_dataset(
     store: &Store,
     request: &mut Request<Body>,
     format: RdfFormat,
+    transaction: Option<Transaction<'_>>,
 ) -> Result<(), HttpError> {
+    let args = RequestParams::from_request_url(request);
     let mut parser = RdfParser::from_format(format);
-    if url_has_query_parameter(request, "lenient") {
+    if args.contains("lenient") {
         parser = parser.lenient();
     }
-    if url_has_query_parameter(request, "no_transaction") {
+    if args.contains("no_transaction") {
+        if let Some(transaction) = transaction {
+            transaction.commit().map_err(internal_server_error)?;
+        }
         let mut loader = web_bulk_loader(store, request);
         loader
             .load_from_reader(parser, request.body_mut())
             .map_err(loader_to_http_error)?;
         loader.commit().map_err(internal_server_error)
+    } else if let Some(mut transaction) = transaction {
+        transaction
+            .load_from_reader(parser, request.body_mut())
+            .map_err(loader_to_http_error)?;
+        transaction.commit().map_err(internal_server_error)
     } else {
         store
             .load_from_reader(parser, request.body_mut())
@@ -1838,7 +1899,8 @@ fn web_bulk_loader<'a>(store: &'a Store, request: &Request<Body>) -> BulkLoader<
             ((size as f64) / elapsed.as_secs_f64()).round()
         )
     });
-    if url_has_query_parameter(request, "lenient") {
+    let args = RequestParams::from_request_url(request);
+    if args.contains("lenient") {
         loader = loader.on_parse_error(move |e| {
             eprintln!("Parsing error: {e}");
             Ok(())
@@ -2123,6 +2185,28 @@ mod tests {
             .success();
         output_file
             .assert("<http://example.com/s> <http://example.com/p> <http://example.com/o> .\n");
+        Ok(())
+    }
+
+    #[test]
+    fn cli_load_file_errors_fail_the_command() -> Result<()> {
+        let store_dir = TempDir::new()?;
+        let input_file = NamedTempFile::new("invalid.nt")?;
+        input_file.write_str("invalid")?;
+        let missing_file = store_dir.child("missing.nt.gz");
+        cli_command()
+            .arg("load")
+            .arg("--location")
+            .arg(store_dir.path())
+            .arg("--file")
+            .arg(input_file.path())
+            .arg(missing_file.path())
+            .assert()
+            .failure()
+            .stderr(
+                predicate::str::contains("Error while loading file")
+                    .and(predicate::str::contains("Error while opening file")),
+            );
         Ok(())
     }
 
@@ -2740,6 +2824,71 @@ mod tests {
     }
 
     #[test]
+    fn get_query_explicit_default_graphs_and_named_graphs() -> Result<()> {
+        let server = ServerTest::new()?;
+
+        let request = Request::builder()
+            .method(Method::PUT)
+            .uri("http://localhost/store/1")
+            .header(CONTENT_TYPE, "text/turtle")
+            .body("<http://example.com/1> <http://example.com/1> <http://example.com/1> .")?;
+        server.test_status(request, StatusCode::CREATED)?;
+
+        let request = Request::builder()
+            .method(Method::PUT)
+            .uri("http://localhost/store/2")
+            .header(CONTENT_TYPE, "text/turtle")
+            .body("<http://example.com/2> <http://example.com/2> <http://example.com/2> .")?;
+        server.test_status(request, StatusCode::CREATED)?;
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/query?default-graph-uri=http://localhost/store/1")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(ACCEPT, "text/csv")
+            .body("query=SELECT%20?s%20WHERE%20{%20?s%20?p%20?o%20}%20ORDER%20BY%20?s")?;
+        server.test_body(request, "s\r\nhttp://example.com/1\r\n")?;
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/query?default-graph-uri=http://localhost/store/1&default-graph-uri=http://localhost/store/2")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(ACCEPT, "text/csv")
+            .body("query=SELECT%20?s%20WHERE%20{%20?s%20?p%20?o%20}%20ORDER%20BY%20?s")?;
+        server.test_body(
+            request,
+            "s\r\nhttp://example.com/1\r\nhttp://example.com/2\r\n",
+        )?;
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/query?default-graph-uri=http://localhost/store/1")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(ACCEPT, "text/csv")
+            .body("query=SELECT%20?s%20WHERE%20{%20GRAPH%20?g%20{%20?s%20?p%20?o%20}}")?;
+        server.test_body(request, "s\r\n")?;
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/query?named-graph-uri=http://localhost/store/1")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(ACCEPT, "text/csv")
+            .body("query=SELECT%20?s%20WHERE%20{%20GRAPH%20?g%20{%20?s%20?p%20?o%20}}")?;
+        server.test_body(request, "s\r\nhttp://example.com/1\r\n")?;
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/query?named-graph-uri=http://localhost/store/1&named-graph-uri=http://localhost/store/2")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(ACCEPT, "text/csv")
+            .body("query=SELECT%20?s%20WHERE%20{%20GRAPH%20?g%20{%20?s%20?p%20?o%20}}")?;
+        server.test_body(
+            request,
+            "s\r\nhttp://example.com/1\r\nhttp://example.com/2\r\n",
+        )
+    }
+
+    #[test]
     fn get_query_union_graph_and_default_graph() -> Result<()> {
         ServerTest::new()?.test_status(Request::builder().uri(
             "http://localhost/query?query=SELECT%20*%20WHERE%20{%20?s%20?p%20?o%20}&union-default-graph&default-graph-uri=http://example.com",
@@ -2971,7 +3120,7 @@ mod tests {
             .uri("http://localhost/store?graph=http://example.com")
             .header(CONTENT_TYPE, "text/turtle")
             .body("<> <http://example.com/p> <http://example.com/o1> .")?;
-        server.test_status(request, StatusCode::NO_CONTENT)?;
+        server.test_status(request, StatusCode::CREATED)?;
 
         // GET
         let request = Request::builder()
@@ -2999,6 +3148,61 @@ mod tests {
         server.test_body(
             request,
             "<http://example.com> <http://example.com/p> <http://example.com/o2> .\n",
+        )
+    }
+
+    #[test]
+    fn graph_store_put_parse_error_preserves_existing_data() -> Result<()> {
+        let server = ServerTest::new()?;
+
+        let triple = "<http://example.com/s> <http://example.com/p> <http://example.com/o> .";
+        server.test_status(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("http://localhost/store?default")
+                .header(CONTENT_TYPE, "application/n-triples")
+                .body(triple)?,
+            StatusCode::NO_CONTENT,
+        )?;
+        server.test_status(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("http://localhost/store?default")
+                .header(CONTENT_TYPE, "text/turtle")
+                .body("<http://example.com/s> <http://example.com/p> .")?,
+            StatusCode::BAD_REQUEST,
+        )?;
+        server.test_body(
+            Request::builder()
+                .uri("http://localhost/store?default")
+                .header(ACCEPT, "application/n-triples")
+                .body(())?,
+            &format!("{triple}\n"),
+        )?;
+
+        let quad = "<http://example.com/s> <http://example.com/p> <http://example.com/o> <http://example.com/g> .";
+        server.test_status(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("http://localhost/store")
+                .header(CONTENT_TYPE, "application/n-quads")
+                .body(quad)?,
+            StatusCode::NO_CONTENT,
+        )?;
+        server.test_status(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("http://localhost/store")
+                .header(CONTENT_TYPE, "application/n-quads")
+                .body("<http://example.com/s> <http://example.com/p> .")?,
+            StatusCode::BAD_REQUEST,
+        )?;
+        server.test_body(
+            Request::builder()
+                .uri("http://localhost/store")
+                .header(ACCEPT, "application/n-quads")
+                .body(())?,
+            &format!("{quad}\n"),
         )
     }
 
@@ -3181,7 +3385,7 @@ mod tests {
 
         // POST - existing graph
         let request = Request::builder()
-            .method(Method::PUT)
+            .method(Method::POST)
             .uri("http://localhost/store/person/1.ttl")
             .header(CONTENT_TYPE, "text/turtle; charset=utf-8")
             .body(())?;
@@ -3220,7 +3424,7 @@ mod tests {
 
         // POST - empty graph to existing graph
         let request = Request::builder()
-            .method(Method::PUT)
+            .method(Method::POST)
             .uri(location)
             .header(CONTENT_TYPE, "text/turtle; charset=utf-8")
             .body(())?;
@@ -3249,7 +3453,7 @@ mod tests {
             .uri("http://localhost/store/person/1.ttl?no_transaction&lenient")
             .header(CONTENT_TYPE, "text/turtle; charset=utf-8")
             .body(invalid_data)?;
-        server.test_status(request, StatusCode::NO_CONTENT)?;
+        server.test_status(request, StatusCode::CREATED)?;
 
         // GET of POST
         let request = Request::builder()
@@ -3321,7 +3525,7 @@ mod tests {
             .uri("http://localhost/store?lenient&graph=http://example.com")
             .header(CONTENT_TYPE, "text/turtle")
             .body("< s> < p> \"\\uD83D\\uDC68\" .")?;
-        server.test_status(request, StatusCode::NO_CONTENT)?;
+        server.test_status(request, StatusCode::CREATED)?;
 
         // GET
         let request = Request::builder()

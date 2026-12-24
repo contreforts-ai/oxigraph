@@ -21,6 +21,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
+use std::str::FromStr;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -722,41 +723,22 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
                 Rc::new(move |tuple| {
                     let (source, language) = to_string_and_language(source(tuple)?)?;
 
-                    let starting_location: usize =
+                    let starting_location =
                         if let ExpressionTerm::IntegerLiteral(v) = starting_loc(tuple)? {
-                            usize::try_from(i64::from(v)).ok()?
+                            i64::from(v)
                         } else {
                             return None;
                         };
                     let length = if let Some(length) = &length {
                         if let ExpressionTerm::IntegerLiteral(v) = length(tuple)? {
-                            Some(usize::try_from(i64::from(v)).ok()?)
+                            Some(i64::from(v))
                         } else {
                             return None;
                         }
                     } else {
                         None
                     };
-
-                    // We want to slice on char indices, not byte indices
-                    let mut start_iter = source
-                        .char_indices()
-                        .skip(starting_location.checked_sub(1)?)
-                        .peekable();
-                    let result = if let Some((start_position, _)) = start_iter.peek().copied() {
-                        if let Some(length) = length {
-                            let mut end_iter = start_iter.skip(length).peekable();
-                            if let Some((end_position, _)) = end_iter.peek() {
-                                &source[start_position..*end_position]
-                            } else {
-                                &source[start_position..]
-                            }
-                        } else {
-                            &source[start_position..]
-                        }
-                    } else {
-                        ""
-                    };
+                    let result = substring(&source, starting_location, length)?;
                     Some(build_plain_literal(result.into(), language))
                 })
             }
@@ -1396,7 +1378,7 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
                                 ExpressionTerm::DoubleLiteral(value) => value.into(),
                                 ExpressionTerm::IntegerLiteral(value) => value.into(),
                                 ExpressionTerm::DecimalLiteral(value) => value.into(),
-                                ExpressionTerm::StringLiteral(value) => value.parse().ok()?,
+                                ExpressionTerm::StringLiteral(value) => from_string_cast(&value)?,
                                 _ => return None,
                             }
                         )))
@@ -1409,7 +1391,7 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
                                 ExpressionTerm::IntegerLiteral(value) => value.into(),
                                 ExpressionTerm::DecimalLiteral(value) => value.into(),
                                 ExpressionTerm::BooleanLiteral(value) => value.into(),
-                                ExpressionTerm::StringLiteral(value) => value.parse().ok()?,
+                                ExpressionTerm::StringLiteral(value) => from_string_cast(&value)?,
                                 _ => return None,
                             }))
                         )
@@ -1422,7 +1404,7 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
                                 ExpressionTerm::IntegerLiteral(value) => value.into(),
                                 ExpressionTerm::DecimalLiteral(value) => value.into(),
                                 ExpressionTerm::BooleanLiteral(value) => value.into(),
-                                ExpressionTerm::StringLiteral(value) => value.parse().ok()?,
+                                ExpressionTerm::StringLiteral(value) => from_string_cast(&value)?,
                                 _ => return None,
                             }))
                         )
@@ -1435,7 +1417,7 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
                                 ExpressionTerm::IntegerLiteral(value) => value,
                                 ExpressionTerm::DecimalLiteral(value) => value.try_into().ok()?,
                                 ExpressionTerm::BooleanLiteral(value) => value.into(),
-                                ExpressionTerm::StringLiteral(value) => value.parse().ok()?,
+                                ExpressionTerm::StringLiteral(value) => from_string_cast(&value)?,
                                 _ => return None,
                             }
                         )))
@@ -1448,7 +1430,7 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
                                 ExpressionTerm::IntegerLiteral(value) => value.into(),
                                 ExpressionTerm::DecimalLiteral(value) => value,
                                 ExpressionTerm::BooleanLiteral(value) => value.into(),
-                                ExpressionTerm::StringLiteral(value) => value.parse().ok()?,
+                                ExpressionTerm::StringLiteral(value) => from_string_cast(&value)?,
                                 _ => return None,
                             }
                         )))
@@ -1459,7 +1441,7 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
                             |t: ExpressionTerm| Some(ExpressionTerm::DateLiteral(match t {
                                 ExpressionTerm::DateLiteral(value) => value,
                                 ExpressionTerm::DateTimeLiteral(value) => value.try_into().ok()?,
-                                ExpressionTerm::StringLiteral(value) => value.parse().ok()?,
+                                ExpressionTerm::StringLiteral(value) => from_string_cast(&value)?,
                                 _ => return None,
                             }))
                         )
@@ -1470,7 +1452,7 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
                             |t: ExpressionTerm| Some(ExpressionTerm::TimeLiteral(match t {
                                 ExpressionTerm::TimeLiteral(value) => value,
                                 ExpressionTerm::DateTimeLiteral(value) => value.into(),
-                                ExpressionTerm::StringLiteral(value) => value.parse().ok()?,
+                                ExpressionTerm::StringLiteral(value) => from_string_cast(&value)?,
                                 _ => return None,
                             }))
                         )
@@ -1481,7 +1463,7 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
                                 ExpressionTerm::DateTimeLiteral(value) => value,
                                 #[cfg(feature = "sep-0002")]
                                 ExpressionTerm::DateLiteral(value) => value.try_into().ok()?,
-                                ExpressionTerm::StringLiteral(value) => value.parse().ok()?,
+                                ExpressionTerm::StringLiteral(value) => from_string_cast(&value)?,
                                 _ => return None,
                             }
                         )))
@@ -1493,7 +1475,7 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
                                 ExpressionTerm::DurationLiteral(value) => value,
                                 ExpressionTerm::YearMonthDurationLiteral(value) => value.into(),
                                 ExpressionTerm::DayTimeDurationLiteral(value) => value.into(),
-                                ExpressionTerm::StringLiteral(value) => value.parse().ok()?,
+                                ExpressionTerm::StringLiteral(value) => from_string_cast(&value)?,
                                 _ => return None,
                             }
                         )))
@@ -1504,7 +1486,7 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
                             ExpressionTerm::YearMonthDurationLiteral(match t {
                                 ExpressionTerm::DurationLiteral(value) => value.try_into().ok()?,
                                 ExpressionTerm::YearMonthDurationLiteral(value) => value,
-                                ExpressionTerm::StringLiteral(value) => value.parse().ok()?,
+                                ExpressionTerm::StringLiteral(value) => from_string_cast(&value)?,
                                 _ => return None,
                             })
                         ))
@@ -1517,7 +1499,8 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
                                     ExpressionTerm::DurationLiteral(value) =>
                                         value.try_into().ok()?,
                                     ExpressionTerm::DayTimeDurationLiteral(value) => value,
-                                    ExpressionTerm::StringLiteral(value) => value.parse().ok()?,
+                                    ExpressionTerm::StringLiteral(value) =>
+                                        from_string_cast(&value)?,
                                     _ => return None,
                                 }
                             ))
@@ -1533,7 +1516,7 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
                                 }
                                 ExpressionTerm::DateLiteral(value) => value.try_into().ok()?,
                                 ExpressionTerm::DateTimeLiteral(value) => value.try_into().ok()?,
-                                ExpressionTerm::StringLiteral(value) => value.parse().ok()?,
+                                ExpressionTerm::StringLiteral(value) => from_string_cast(&value)?,
                                 _ => return None,
                             }))
                         )
@@ -1545,7 +1528,7 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
                                 ExpressionTerm::GYearMonthLiteral(value) => value,
                                 ExpressionTerm::DateLiteral(value) => value.into(),
                                 ExpressionTerm::DateTimeLiteral(value) => value.try_into().ok()?,
-                                ExpressionTerm::StringLiteral(value) => value.parse().ok()?,
+                                ExpressionTerm::StringLiteral(value) => from_string_cast(&value)?,
                                 _ => return None,
                             }
                         )))
@@ -1559,7 +1542,7 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
                                 ExpressionTerm::GMonthDayLiteral(value) => value.into(),
                                 ExpressionTerm::DateLiteral(value) => value.into(),
                                 ExpressionTerm::DateTimeLiteral(value) => value.into(),
-                                ExpressionTerm::StringLiteral(value) => value.parse().ok()?,
+                                ExpressionTerm::StringLiteral(value) => from_string_cast(&value)?,
                                 _ => return None,
                             }))
                         )
@@ -1571,7 +1554,7 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
                                 ExpressionTerm::GMonthDayLiteral(value) => value,
                                 ExpressionTerm::DateLiteral(value) => value.into(),
                                 ExpressionTerm::DateTimeLiteral(value) => value.into(),
-                                ExpressionTerm::StringLiteral(value) => value.parse().ok()?,
+                                ExpressionTerm::StringLiteral(value) => from_string_cast(&value)?,
                                 _ => return None,
                             }
                         )))
@@ -1584,7 +1567,7 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
                                 ExpressionTerm::GMonthDayLiteral(value) => value.into(),
                                 ExpressionTerm::DateLiteral(value) => value.into(),
                                 ExpressionTerm::DateTimeLiteral(value) => value.into(),
-                                ExpressionTerm::StringLiteral(value) => value.parse().ok()?,
+                                ExpressionTerm::StringLiteral(value) => from_string_cast(&value)?,
                                 _ => return None,
                             }))
                         )
@@ -1952,6 +1935,8 @@ fn triple_equals(a: &ExpressionTriple, b: &ExpressionTriple) -> Option<bool> {
 }
 
 /// Comparison for <, >, <= and >= operators
+///
+/// Must be a sub order of the one used for ORDER BY
 fn partial_cmp(a: &ExpressionTerm, b: &ExpressionTerm) -> Option<Ordering> {
     if a == b {
         return Some(Ordering::Equal);
@@ -1967,8 +1952,15 @@ fn partial_cmp(a: &ExpressionTerm, b: &ExpressionTerm) -> Option<Ordering> {
     partial_cmp_literals(a, b)
 }
 
-pub fn partial_cmp_literals(a: &ExpressionTerm, b: &ExpressionTerm) -> Option<Ordering> {
+fn partial_cmp_literals(a: &ExpressionTerm, b: &ExpressionTerm) -> Option<Ordering> {
     match a {
+        ExpressionTerm::BooleanLiteral(a) => {
+            if let ExpressionTerm::BooleanLiteral(b) = b {
+                a.partial_cmp(b)
+            } else {
+                None
+            }
+        }
         ExpressionTerm::StringLiteral(a) => {
             if let ExpressionTerm::StringLiteral(b) = b {
                 a.partial_cmp(b)
@@ -2381,9 +2373,50 @@ fn write_hexa_bytes(bytes: &[u8], buffer: &mut String) {
     }
 }
 
+fn substring(source_string: &str, start: i64, length: Option<i64>) -> Option<&str> {
+    // We make start and end zero-based
+    let start = start.checked_sub(1)?;
+    let end = if let Some(length) = length {
+        Some(start.checked_add(length)?)
+    } else {
+        None
+    };
+    let mut start_position = None;
+    // We want to slice on char indices, not byte indices
+    for (position, (byte_position, _)) in source_string.char_indices().enumerate() {
+        let position = i64::try_from(position).ok()?;
+        if start <= position && end.is_none_or(|end| position < end) {
+            start_position.get_or_insert(byte_position);
+        } else if let Some(start_position) = start_position {
+            return Some(&source_string[start_position..byte_position]);
+        }
+    }
+    Some(start_position.map_or("", |start_position| &source_string[start_position..]))
+}
+
+/// Casting from a string first collapses its whitespace (XPath functions 19.2),
+/// and none of the cast target types allows inner whitespace.
+fn from_string_cast<T: FromStr>(value: &str) -> Option<T> {
+    value.trim_matches([' ', '\t', '\r', '\n']).parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn substr() {
+        assert_eq!(substring("motor car", 6, None), Some(" car"));
+        assert_eq!(substring("metadata", 4, Some(3)), Some("ada"));
+        assert_eq!(substring("12345", 0, Some(3)), Some("12"));
+        assert_eq!(substring("12345", 5, Some(-3)), Some(""));
+        assert_eq!(substring("12345", -3, Some(5)), Some("1"));
+        assert_eq!(substring("", 1, Some(3)), Some(""));
+        assert_eq!(
+            substring("a\u{e9}\u{65e5}z", 2, Some(2)),
+            Some("\u{e9}\u{65e5}")
+        );
+    }
 
     #[test]
     fn uuid() {
