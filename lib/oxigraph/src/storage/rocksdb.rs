@@ -22,7 +22,7 @@ use crate::storage::rocksdb_wrapper::{VaultKey, VaultOptions};
 #[cfg(feature = "vault")]
 use crate::storage::vault::{
     FORMAT_RECORD, META_FORMAT_KEY, META_K_ID_KEY, META_POLICY_KEY, META_RECORD_COUNT, VaultHasher,
-    VaultPolicy, check_format_record,
+    VaultId, VaultPolicy, check_format_record, encode_record,
 };
 use crate::storage::{DEFAULT_BULK_LOAD_BATCH_SIZE, map_thread_result};
 use rustc_hash::{FxBuildHasher, FxHashSet};
@@ -77,6 +77,12 @@ const VAULT_PLAIN_CFS: [&str; 10] = [
     "vault_dosp",
 ];
 
+/// Exclusive end of a range over all the keys of a vault index. The ids are
+/// uniform, so unlike the encoded terms of the plain indexes a key may start
+/// with `0xFF`: this is longer than any key, hence greater than all of them.
+#[cfg(feature = "vault")]
+const VAULT_KEYS_END: [u8; 65] = [u8::MAX; 65];
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RocksDbStorageOptions {
     pub max_open_files: Option<i32>,
@@ -113,11 +119,130 @@ pub struct RocksDbStorage {
     vault: Option<Arc<VaultState>>,
 }
 
-/// What `vault_meta` holds, loaded and verified at open.
+/// What `vault_meta` holds, loaded and verified at open, and the column
+/// families the quads of vaulted graphs go to.
 #[cfg(feature = "vault")]
 struct VaultState {
     policy: VaultPolicy,
     hasher: VaultHasher,
+    terms_cf: ColumnFamily,
+    graphs_cf: ColumnFamily,
+    /// Indexes of the named graphs, with the order of their keys.
+    quad_cfs: [(ColumnFamily, [QuadPosition; 4]); 6],
+    /// Indexes of the default graph, with the order of their keys.
+    triple_cfs: [(ColumnFamily, [QuadPosition; 3]); 3],
+}
+
+#[cfg(feature = "vault")]
+#[derive(Clone, Copy)]
+enum QuadPosition {
+    S,
+    P,
+    O,
+    G,
+}
+
+#[cfg(feature = "vault")]
+impl VaultState {
+    fn new(db: &Db, policy: VaultPolicy, hasher: VaultHasher) -> Result<Self, StorageError> {
+        use QuadPosition::{G, O, P, S};
+
+        Ok(Self {
+            policy,
+            hasher,
+            terms_cf: db.column_family(VAULT_TERMS_CF)?,
+            graphs_cf: db.column_family("vault_graphs")?,
+            quad_cfs: [
+                (db.column_family("vault_spog")?, [S, P, O, G]),
+                (db.column_family("vault_posg")?, [P, O, S, G]),
+                (db.column_family("vault_ospg")?, [O, S, P, G]),
+                (db.column_family("vault_gspo")?, [G, S, P, O]),
+                (db.column_family("vault_gpos")?, [G, P, O, S]),
+                (db.column_family("vault_gosp")?, [G, O, S, P]),
+            ],
+            triple_cfs: [
+                (db.column_family("vault_dspo")?, [S, P, O]),
+                (db.column_family("vault_dpos")?, [P, O, S]),
+                (db.column_family("vault_dosp")?, [O, S, P]),
+            ],
+        })
+    }
+
+    fn insert_quad(&self, sink: &mut impl KeySink, quad: QuadRef<'_>) {
+        let encoded = EncodedQuad::from(quad);
+        let s = self.insert_term(sink, quad.subject.into(), &encoded.subject);
+        let p = self.insert_term(sink, quad.predicate.into(), &encoded.predicate);
+        let o = self.insert_term(sink, quad.object, &encoded.object);
+        let graph_name = match quad.graph_name {
+            GraphNameRef::NamedNode(g) => Some(g.into()),
+            GraphNameRef::BlankNode(g) => Some(g.into()),
+            GraphNameRef::DefaultGraph => None,
+        };
+        let g = graph_name.map(|g| self.insert_named_graph(sink, g));
+        self.for_each_key([s, p, o], g, |cf, key| sink.insert_key(cf, key));
+    }
+
+    /// The `vault_terms` records are kept: other quads may use them.
+    fn remove_quad(&self, sink: &mut impl KeySink, quad: QuadRef<'_>) {
+        let encoded = EncodedQuad::from(quad);
+        let g = (!quad.graph_name.is_default_graph()).then(|| self.hasher.id(&encoded.graph_name));
+        self.for_each_key(
+            [&encoded.subject, &encoded.predicate, &encoded.object].map(|t| self.hasher.id(t)),
+            g,
+            |cf, key| sink.remove_key(cf, key),
+        );
+    }
+
+    fn insert_named_graph(
+        &self,
+        sink: &mut impl KeySink,
+        graph_name: NamedOrBlankNodeRef<'_>,
+    ) -> VaultId {
+        let id = self.insert_term(sink, graph_name.into(), &graph_name.into());
+        sink.insert_key(&self.graphs_cf, &id.0);
+        id
+    }
+
+    fn insert_term(
+        &self,
+        sink: &mut impl KeySink,
+        term: TermRef<'_>,
+        encoded: &EncodedTerm,
+    ) -> VaultId {
+        let (id, record) = encode_record(&self.hasher, term, encoded);
+        sink.insert_value(&self.terms_cf, &id.0, &record);
+        id
+    }
+
+    /// Calls `f` with the key of the quad in each index, in the default graph
+    /// indexes if there is no graph id.
+    fn for_each_key(
+        &self,
+        [s, p, o]: [VaultId; 3],
+        g: Option<VaultId>,
+        mut f: impl FnMut(&ColumnFamily, &[u8]),
+    ) {
+        if let Some(g) = g {
+            for (cf, order) in &self.quad_cfs {
+                let key = order.map(|position| match position {
+                    QuadPosition::S => s.0,
+                    QuadPosition::P => p.0,
+                    QuadPosition::O => o.0,
+                    QuadPosition::G => g.0,
+                });
+                f(cf, key.as_flattened());
+            }
+        } else {
+            for (cf, order) in &self.triple_cfs {
+                let key = order.map(|position| match position {
+                    QuadPosition::S | QuadPosition::G => s.0,
+                    QuadPosition::P => p.0,
+                    QuadPosition::O => o.0,
+                });
+                f(cf, key.as_flattened());
+            }
+        }
+    }
 }
 
 impl RocksDbStorage {
@@ -202,6 +327,14 @@ impl RocksDbStorage {
         self.vault.as_deref().map(|v| &v.hasher)
     }
 
+    /// The vault, if the quads of this graph go to it.
+    #[cfg(feature = "vault")]
+    fn vault_of(&self, graph_name: GraphNameRef<'_>) -> Option<&VaultState> {
+        self.vault
+            .as_deref()
+            .filter(|v| v.policy.is_vaulted(graph_name))
+    }
+
     /// Fail-closed open sequence, run before anything else touches the store
     /// (in particular before `migrate`). `policy` is `Some` for read-write
     /// opens, which may create the store, and `None` for read-only opens.
@@ -241,10 +374,7 @@ impl RocksDbStorage {
             );
             t.commit()?;
             db.flush()?;
-            return Ok(VaultState {
-                policy: policy.clone(),
-                hasher: VaultHasher::new(*k_id),
-            });
+            return VaultState::new(db, policy.clone(), VaultHasher::new(*k_id));
         }
         if db.snapshot().len(&meta_cf)? != META_RECORD_COUNT {
             return Err(
@@ -290,10 +420,7 @@ impl RocksDbStorage {
                 ));
             }
         }
-        Ok(VaultState {
-            policy: stored_policy,
-            hasher: VaultHasher::new(k_id),
-        })
+        VaultState::new(db, stored_policy, VaultHasher::new(k_id))
     }
 
     /// True when no column family holds anything.
@@ -1179,6 +1306,8 @@ impl StrLookup for RocksDbStorageReader<'_> {
 trait KeySink {
     fn insert_key(&mut self, column_family: &ColumnFamily, key: &[u8]);
     fn remove_key(&mut self, column_family: &ColumnFamily, key: &[u8]);
+    #[cfg(feature = "vault")]
+    fn insert_value(&mut self, column_family: &ColumnFamily, key: &[u8], value: &[u8]);
 }
 
 impl KeySink for Transaction {
@@ -1188,6 +1317,11 @@ impl KeySink for Transaction {
 
     fn remove_key(&mut self, column_family: &ColumnFamily, key: &[u8]) {
         self.remove(column_family, key)
+    }
+
+    #[cfg(feature = "vault")]
+    fn insert_value(&mut self, column_family: &ColumnFamily, key: &[u8], value: &[u8]) {
+        self.insert(column_family, key, value)
     }
 }
 
@@ -1199,9 +1333,14 @@ impl KeySink for ReadableTransaction<'_> {
     fn remove_key(&mut self, column_family: &ColumnFamily, key: &[u8]) {
         self.remove(column_family, key)
     }
+
+    #[cfg(feature = "vault")]
+    fn insert_value(&mut self, column_family: &ColumnFamily, key: &[u8], value: &[u8]) {
+        self.insert(column_family, key, value)
+    }
 }
 
-/// A set of quad indexes: today only the plain one.
+/// The plain quad indexes. Those of the vault are in `VaultState`.
 struct IndexSet<'a> {
     storage: &'a RocksDbStorage,
 }
@@ -1324,6 +1463,11 @@ pub struct RocksDbStorageTransaction<'a> {
 
 impl RocksDbStorageTransaction<'_> {
     pub fn insert(&mut self, quad: QuadRef<'_>) {
+        #[cfg(feature = "vault")]
+        if let Some(vault) = self.storage.vault_of(quad.graph_name) {
+            vault.insert_quad(&mut self.transaction, quad);
+            return;
+        }
         let encoded = quad.into();
         IndexSet::new(self.storage).insert_quad(&mut self.transaction, &mut self.buffer, &encoded);
         self.insert_term(quad.subject.into(), &encoded.subject);
@@ -1339,6 +1483,11 @@ impl RocksDbStorageTransaction<'_> {
     }
 
     pub fn insert_named_graph(&mut self, graph_name: NamedOrBlankNodeRef<'_>) {
+        #[cfg(feature = "vault")]
+        if let Some(vault) = self.storage.vault_of(graph_name.into()) {
+            vault.insert_named_graph(&mut self.transaction, graph_name);
+            return;
+        }
         let encoded_graph_name = graph_name.into();
 
         self.buffer.clear();
@@ -1369,19 +1518,37 @@ impl RocksDbStorageTransaction<'_> {
     }
 
     pub fn remove(&mut self, quad: QuadRef<'_>) {
+        #[cfg(feature = "vault")]
+        if let Some(vault) = self.storage.vault_of(quad.graph_name) {
+            vault.remove_quad(&mut self.transaction, quad);
+            return;
+        }
         self.remove_encoded(&quad.into())
     }
 
+    /// Removes from the plain indexes: `quad` must have been read from them.
     fn remove_encoded(&mut self, quad: &EncodedQuad) {
         IndexSet::new(self.storage).remove_quad(&mut self.transaction, &mut self.buffer, quad);
     }
 
     pub fn clear_default_graph(&mut self) {
         IndexSet::new(self.storage).clear_default_graph(&mut self.transaction);
+        #[cfg(feature = "vault")]
+        if let Some(vault) = &self.storage.vault {
+            for (cf, _) in &vault.triple_cfs {
+                self.transaction.remove_range(cf, &[], &VAULT_KEYS_END);
+            }
+        }
     }
 
     pub fn clear_all_named_graphs(&mut self) {
         IndexSet::new(self.storage).clear_all_named_graphs(&mut self.transaction);
+        #[cfg(feature = "vault")]
+        if let Some(vault) = &self.storage.vault {
+            for (cf, _) in &vault.quad_cfs {
+                self.transaction.remove_range(cf, &[], &VAULT_KEYS_END);
+            }
+        }
     }
 
     pub fn clear_all_graphs(&mut self) {
@@ -1393,12 +1560,17 @@ impl RocksDbStorageTransaction<'_> {
         self.clear_all_named_graphs();
         self.transaction
             .remove_range(&self.storage.graphs_cf, &[], &[u8::MAX]);
+        #[cfg(feature = "vault")]
+        if let Some(vault) = &self.storage.vault {
+            self.transaction
+                .remove_range(&vault.graphs_cf, &[], &VAULT_KEYS_END);
+        }
     }
 
     pub fn clear(&mut self) {
         self.clear_default_graph();
         self.remove_all_named_graphs();
-        // TODO: clear id2str?
+        // TODO: clear id2str? And vault_terms, whose records stay sealed
     }
 
     pub fn commit(self) -> Result<(), StorageError> {
@@ -1422,6 +1594,11 @@ impl RocksDbStorageReadableTransaction<'_> {
     }
 
     pub fn insert(&mut self, quad: QuadRef<'_>) {
+        #[cfg(feature = "vault")]
+        if let Some(vault) = self.storage.vault_of(quad.graph_name) {
+            vault.insert_quad(&mut self.transaction, quad);
+            return;
+        }
         let encoded = quad.into();
         IndexSet::new(self.storage).insert_quad(&mut self.transaction, &mut self.buffer, &encoded);
         self.insert_term(quad.subject.into(), &encoded.subject);
@@ -1437,6 +1614,11 @@ impl RocksDbStorageReadableTransaction<'_> {
     }
 
     pub fn insert_named_graph(&mut self, graph_name: NamedOrBlankNodeRef<'_>) {
+        #[cfg(feature = "vault")]
+        if let Some(vault) = self.storage.vault_of(graph_name.into()) {
+            vault.insert_named_graph(&mut self.transaction, graph_name);
+            return;
+        }
         let encoded_graph_name = graph_name.into();
 
         self.buffer.clear();
@@ -1467,14 +1649,24 @@ impl RocksDbStorageReadableTransaction<'_> {
     }
 
     pub fn remove(&mut self, quad: QuadRef<'_>) {
+        #[cfg(feature = "vault")]
+        if let Some(vault) = self.storage.vault_of(quad.graph_name) {
+            vault.remove_quad(&mut self.transaction, quad);
+            return;
+        }
         self.remove_encoded(&quad.into())
     }
 
+    /// Removes from the plain indexes: `quad` must have been read from them.
     fn remove_encoded(&mut self, quad: &EncodedQuad) {
         IndexSet::new(self.storage).remove_quad(&mut self.transaction, &mut self.buffer, quad);
     }
 
     pub fn clear_graph(&mut self, graph_name: GraphNameRef<'_>) -> Result<(), StorageError> {
+        #[cfg(feature = "vault")]
+        if self.storage.vault_of(graph_name).is_some() {
+            return Err(vault_unsupported());
+        }
         self.clear_encoded_graph(&graph_name.into())
     }
 
@@ -1495,6 +1687,10 @@ impl RocksDbStorageReadableTransaction<'_> {
     }
 
     pub fn clear_all_named_graphs(&mut self) -> Result<(), StorageError> {
+        #[cfg(feature = "vault")]
+        if self.storage.vault.is_some() {
+            return Err(vault_unsupported());
+        }
         let mut offset = 0;
         loop {
             let graph_names = self
@@ -1522,6 +1718,10 @@ impl RocksDbStorageReadableTransaction<'_> {
         &mut self,
         graph_name: NamedOrBlankNodeRef<'_>,
     ) -> Result<(), StorageError> {
+        #[cfg(feature = "vault")]
+        if self.storage.vault_of(graph_name.into()).is_some() {
+            return Err(vault_unsupported());
+        }
         self.remove_encoded_named_graph(&graph_name.into())
     }
 
@@ -1535,6 +1735,10 @@ impl RocksDbStorageReadableTransaction<'_> {
     }
 
     pub fn remove_all_named_graphs(&mut self) -> Result<(), StorageError> {
+        #[cfg(feature = "vault")]
+        if self.storage.vault.is_some() {
+            return Err(vault_unsupported());
+        }
         loop {
             let graph_names = self
                 .reader()
@@ -1678,6 +1882,13 @@ impl RocksDbStorageBulkLoader<'_> {
     }
 }
 
+/// Fails closed where vaulted graphs are not handled yet: the operation would
+/// otherwise write them in plain or silently skip them.
+#[cfg(feature = "vault")]
+fn vault_unsupported() -> StorageError {
+    StorageError::Other("This operation does not support vaulted graphs yet".into())
+}
+
 struct FileBulkLoader<'a> {
     storage: &'a RocksDbStorage,
     id2str: HashMap<StrHash, Box<str>, BuildHasherDefault<StrHashHasher>>,
@@ -1724,6 +1935,10 @@ impl<'a> FileBulkLoader<'a> {
 
     fn encode(&mut self, quads: Vec<Quad>) -> Result<(), StorageError> {
         for quad in quads {
+            #[cfg(feature = "vault")]
+            if self.storage.vault_of(quad.graph_name.as_ref()).is_some() {
+                return Err(vault_unsupported());
+            }
             let encoded = EncodedQuad::from(quad.as_ref());
             if quad.graph_name.is_default_graph() {
                 if self.triples.insert(encoded.clone()) {
@@ -3219,6 +3434,22 @@ mod vault_write_tests {
         assert!(t.remove_all_named_graphs().is_err());
         assert!(t.clear_all_graphs().is_err());
         assert!(t.clear().is_err());
+    }
+
+    #[test]
+    fn clearing_reaches_the_highest_vault_ids() {
+        let dir = TempDir::new().unwrap();
+        let storage = create(&dir, true, false);
+        let mut t = storage.start_transaction().unwrap();
+        for cf in VAULT_PLAIN_CFS {
+            let cf = storage.db.column_family(cf).unwrap();
+            t.transaction.insert_empty(&cf, &[u8::MAX; 64]);
+        }
+        t.commit().unwrap();
+        let mut t = storage.start_transaction().unwrap();
+        t.clear();
+        t.commit().unwrap();
+        assert_empty(&storage, &VAULT_PLAIN_CFS, "after clear");
     }
 
     #[test]
