@@ -1602,7 +1602,13 @@ impl RocksDbStorageTransaction<'_> {
     pub fn clear(&mut self) {
         self.clear_default_graph();
         self.remove_all_named_graphs();
-        // TODO: clear id2str? And vault_terms, whose records stay sealed
+        // TODO: clear id2str?
+        // Nothing uses the vaulted terms anymore: do not leave secrets behind
+        #[cfg(feature = "vault")]
+        if let Some(vault) = &self.storage.vault {
+            self.transaction
+                .remove_range(&vault.terms_cf, &[], &VAULT_KEYS_END);
+        }
     }
 
     pub fn commit(self) -> Result<(), StorageError> {
