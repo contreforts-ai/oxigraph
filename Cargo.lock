@@ -1811,7 +1811,7 @@ dependencies = [
 [[package]]
 name = "oxnative"
 version = "0.1.0-dev"
-source = "git+https://github.com/ds-labs-org/oxnative?rev=75f64e893bfdc04022056cc8f3ca7a612bfa84c0#75f64e893bfdc04022056cc8f3ca7a612bfa84c0"
+source = "git+https://github.com/ds-labs-org/oxnative?rev=4849ac2f7dc2e807ad24bb7bc61ef1b6f0c9e19c#4849ac2f7dc2e807ad24bb7bc61ef1b6f0c9e19c"
 dependencies = [
  "fjall",
 ]
