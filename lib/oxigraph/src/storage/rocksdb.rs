@@ -2783,3 +2783,481 @@ mod vault_open_tests {
         assert_refused(dir.path(), "plain data but no meta");
     }
 }
+
+#[cfg(all(test, feature = "vault"))]
+#[expect(clippy::panic, clippy::unwrap_used)]
+mod vault_write_tests {
+    use super::*;
+    use crate::model::{BlankNodeRef, GraphName, Literal, NamedNode, NamedNodeRef, Term};
+    use crate::storage::vault::{VaultId, decode_record};
+    use std::collections::BTreeSet;
+    use tempfile::TempDir;
+
+    const SECRET: NamedNodeRef<'_> = NamedNodeRef::new_unchecked("http://s.example/g");
+    const PUBLIC: NamedNodeRef<'_> = NamedNodeRef::new_unchecked("http://p.example/g");
+    const PLAIN_CFS: [&str; 11] = [
+        ID2STR_CF, SPOG_CF, POSG_CF, OSPG_CF, GSPO_CF, GPOS_CF, GOSP_CF, DSPO_CF, DPOS_CF, DOSP_CF,
+        GRAPHS_CF,
+    ];
+    const MARKER: i64 = 0x5EC2_E7A1_B2C3_D4E5;
+
+    type Entries = Vec<(Vec<u8>, Vec<u8>)>;
+
+    fn create(dir: &TempDir, default_graph: bool, blank_node_graphs: bool) -> RocksDbStorage {
+        RocksDbStorage::open_with_vault(
+            dir.path(),
+            RocksDbStorageOptions::default(),
+            VaultKey::new([1; 32]),
+            &VaultPolicy {
+                graphs: BTreeSet::from([SECRET.as_str().to_owned()]),
+                graph_prefixes: BTreeSet::from(["http://s.example/p/".to_owned()]),
+                default_graph,
+                blank_node_graphs,
+            },
+        )
+        .unwrap()
+    }
+
+    /// A quad with short (inlined) terms, a long one and a numeric.
+    fn quads(graph: impl Into<GraphName>) -> Vec<Quad> {
+        let graph = graph.into();
+        let s = NamedNode::new_unchecked("urn:zq-subj");
+        [
+            Term::from(Literal::new_simple_literal("zq-short")),
+            Literal::new_simple_literal("zq-a-long-literal-over-sixteen-bytes").into(),
+            Literal::from(MARKER).into(),
+        ]
+        .into_iter()
+        .map(|o| {
+            Quad::new(
+                s.clone(),
+                NamedNode::new_unchecked("urn:zq-pred"),
+                o,
+                graph.clone(),
+            )
+        })
+        .collect()
+    }
+
+    /// Runs `write` through both kinds of transaction, on a store each.
+    fn both(
+        policy: (bool, bool),
+        write: impl Fn(&mut dyn Writer),
+        check: impl Fn(&RocksDbStorage),
+    ) {
+        for readable in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let storage = create(&dir, policy.0, policy.1);
+            if readable {
+                let mut t = storage.start_readable_transaction().unwrap();
+                write(&mut t);
+                t.commit().unwrap();
+            } else {
+                let mut t = storage.start_transaction().unwrap();
+                write(&mut t);
+                t.commit().unwrap();
+            }
+            check(&storage);
+        }
+    }
+
+    trait Writer {
+        fn insert(&mut self, quad: &Quad);
+        fn remove(&mut self, quad: &Quad);
+        fn insert_named_graph(&mut self, graph: NamedNodeRef<'_>);
+    }
+
+    macro_rules! writer {
+        ($t:ident) => {
+            impl Writer for $t<'_> {
+                fn insert(&mut self, quad: &Quad) {
+                    $t::insert(self, quad.as_ref())
+                }
+                fn remove(&mut self, quad: &Quad) {
+                    $t::remove(self, quad.as_ref())
+                }
+                fn insert_named_graph(&mut self, graph: NamedNodeRef<'_>) {
+                    $t::insert_named_graph(self, graph.into())
+                }
+            }
+        };
+    }
+    writer!(RocksDbStorageTransaction);
+    writer!(RocksDbStorageReadableTransaction);
+
+    fn entries(storage: &RocksDbStorage, cf: &'static str) -> Entries {
+        let cf = storage.db.column_family(cf).unwrap();
+        let reader = storage.db.snapshot();
+        let mut iter = reader.iter(&cf);
+        let mut out = Vec::new();
+        while let Some(key) = iter.key() {
+            let key = key.to_vec();
+            let value = reader.get(&cf, &key).unwrap().unwrap().as_ref().to_vec();
+            out.push((key, value));
+            iter.next();
+        }
+        iter.status().unwrap();
+        out
+    }
+
+    fn keys(storage: &RocksDbStorage, cf: &'static str) -> BTreeSet<Vec<u8>> {
+        entries(storage, cf).into_iter().map(|(k, _)| k).collect()
+    }
+
+    fn assert_empty(storage: &RocksDbStorage, cfs: &[&'static str], what: &str) {
+        for cf in cfs {
+            assert!(entries(storage, cf).is_empty(), "{what}: {cf} is not empty");
+        }
+    }
+
+    fn assert_no_vault_data(storage: &RocksDbStorage, what: &str) {
+        assert_empty(storage, &VAULT_PLAIN_CFS, what);
+        assert_empty(storage, &[VAULT_TERMS_CF], what);
+    }
+
+    fn ids(storage: &RocksDbStorage, quad: &Quad) -> [Vec<u8>; 4] {
+        let hasher = storage.vault_hasher().unwrap();
+        let quad = EncodedQuad::from(quad.as_ref());
+        [
+            &quad.subject,
+            &quad.predicate,
+            &quad.object,
+            &quad.graph_name,
+        ]
+        .map(|t| hasher.id(t).0.to_vec())
+    }
+
+    fn contains(entries: &Entries, needle: &[u8]) -> bool {
+        entries
+            .iter()
+            .flat_map(|(k, v)| [k, v])
+            .any(|b| b.windows(needle.len()).any(|w| w == needle))
+    }
+
+    /// Every form in which the terms of [`quads`] could show up.
+    fn needles() -> Vec<Vec<u8>> {
+        let mut needles = [
+            "zq-subj",
+            "zq-pred",
+            "zq-short",
+            "zq-a-long-literal",
+            "s.example",
+        ]
+        .map(|s| s.as_bytes().to_vec())
+        .to_vec();
+        needles.push(MARKER.to_be_bytes().to_vec());
+        // The unkeyed hash of a long term confirms a guess
+        needles.push(
+            StrHash::new("zq-a-long-literal-over-sixteen-bytes")
+                .to_be_bytes()
+                .to_vec(),
+        );
+        needles
+    }
+
+    fn files_contain(dir: &Path, needle: &[u8]) -> bool {
+        std::fs::read_dir(dir).unwrap().any(|e| {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                files_contain(&path, needle)
+            } else {
+                std::fs::read(&path)
+                    .unwrap()
+                    .windows(needle.len())
+                    .any(|w| w == needle)
+            }
+        })
+    }
+
+    #[test]
+    fn vaulted_quads_only_reach_the_vault() {
+        let vaulted: [(GraphName, (bool, bool)); 4] = [
+            (SECRET.into(), (false, false)),
+            (
+                NamedNodeRef::new_unchecked("http://s.example/p/1").into(),
+                (false, false),
+            ),
+            (GraphName::DefaultGraph, (true, false)),
+            (BlankNodeRef::new_unchecked("g").into(), (false, true)),
+        ];
+        for (graph, policy) in vaulted {
+            both(
+                policy,
+                |t| quads(graph.clone()).iter().for_each(|q| t.insert(q)),
+                |s| {
+                    assert_empty(s, &PLAIN_CFS, &graph.to_string());
+                    let is_default = graph.is_default_graph();
+                    for cf in VAULT_PLAIN_CFS {
+                        let expected = match cf {
+                            "vault_graphs" => usize::from(!is_default),
+                            "vault_dspo" | "vault_dpos" | "vault_dosp" => {
+                                if is_default {
+                                    3
+                                } else {
+                                    0
+                                }
+                            }
+                            _ => {
+                                if is_default {
+                                    0
+                                } else {
+                                    3
+                                }
+                            }
+                        };
+                        assert_eq!(entries(s, cf).len(), expected, "{cf} for {graph}");
+                    }
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn plain_quads_never_reach_the_vault() {
+        for graph in [
+            GraphName::from(PUBLIC),
+            GraphName::DefaultGraph,
+            BlankNodeRef::new_unchecked("g").into(),
+        ] {
+            both(
+                (false, false),
+                |t| quads(graph.clone()).iter().for_each(|q| t.insert(q)),
+                |s| {
+                    assert_no_vault_data(s, &graph.to_string());
+                    assert_eq!(s.snapshot().len().unwrap(), 3);
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn index_keys_are_keyed_ids_in_index_order() {
+        let named = quads(SECRET).remove(0);
+        let default = quads(GraphName::DefaultGraph).remove(0);
+        both(
+            (true, false),
+            |t| {
+                t.insert(&named);
+                t.insert(&default);
+            },
+            |s| {
+                for (quad, cfs) in [
+                    (&named, &VAULT_PLAIN_CFS[1..7]),
+                    (&default, &VAULT_PLAIN_CFS[7..]),
+                ] {
+                    let ids = ids(s, quad);
+                    for cf in cfs {
+                        let order = cf.strip_prefix("vault_").unwrap();
+                        let order = order.strip_prefix('d').unwrap_or(order);
+                        let key = order
+                            .chars()
+                            .flat_map(|c| ids["spog".find(c).unwrap()].clone())
+                            .collect::<Vec<_>>();
+                        assert_eq!(entries(s, cf), [(key, Vec::new())], "{cf}");
+                    }
+                }
+                let [.., g] = ids(s, &named);
+                assert_eq!(entries(s, "vault_graphs"), [(g, Vec::new())]);
+            },
+        );
+    }
+
+    #[test]
+    fn every_term_of_a_vaulted_quad_has_a_record() {
+        both(
+            (false, false),
+            |t| quads(SECRET).iter().for_each(|q| t.insert(q)),
+            |s| {
+                let mut expected = BTreeSet::new();
+                for quad in quads(SECRET) {
+                    expected.extend(ids(s, &quad));
+                }
+                let mut terms = Vec::new();
+                for (key, record) in entries(s, VAULT_TERMS_CF) {
+                    assert!(expected.remove(&key), "unexpected record");
+                    let key = VaultId(key.try_into().unwrap());
+                    terms.push(
+                        decode_record(s.vault_hasher().unwrap(), &key, &record)
+                            .unwrap()
+                            .term,
+                    );
+                }
+                assert!(expected.is_empty(), "missing records");
+                assert!(terms.contains(&EncodedTerm::from(SECRET)));
+            },
+        );
+    }
+
+    #[test]
+    fn named_graph_declarations_are_routed() {
+        both(
+            (false, false),
+            |t| {
+                t.insert_named_graph(SECRET);
+                t.insert_named_graph(PUBLIC);
+            },
+            |s| {
+                let id = s.vault_hasher().unwrap().id(&SECRET.into());
+                assert_eq!(keys(s, "vault_graphs"), BTreeSet::from([id.0.to_vec()]));
+                assert_eq!(keys(s, VAULT_TERMS_CF), BTreeSet::from([id.0.to_vec()]));
+                assert_eq!(
+                    keys(s, GRAPHS_CF),
+                    BTreeSet::from([encode_term(&PUBLIC.into())])
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn removals_only_touch_the_side_of_their_graph() {
+        for (removed, kept) in [(SECRET, PUBLIC), (PUBLIC, SECRET)] {
+            both(
+                (false, false),
+                |t| {
+                    for quad in quads(removed).iter().chain(&quads(kept)) {
+                        t.insert(quad);
+                    }
+                    quads(removed).iter().for_each(|q| t.remove(q));
+                },
+                |s| {
+                    let (vault, plain) = if removed == SECRET { (0, 3) } else { (3, 0) };
+                    for cf in &VAULT_PLAIN_CFS[1..7] {
+                        assert_eq!(entries(s, cf).len(), vault, "{cf} without {removed}");
+                    }
+                    for cf in &PLAIN_CFS[1..7] {
+                        assert_eq!(entries(s, cf).len(), plain, "{cf} without {removed}");
+                    }
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn vaulted_default_graph_quads_can_be_removed() {
+        both(
+            (true, false),
+            |t| {
+                let quads = quads(GraphName::DefaultGraph);
+                quads.iter().for_each(|q| t.insert(q));
+                quads.iter().for_each(|q| t.remove(q));
+            },
+            |s| assert_empty(s, &VAULT_PLAIN_CFS, "after removal"),
+        );
+    }
+
+    #[test]
+    fn no_term_of_a_vaulted_graph_leaks_with_a_positive_control() {
+        for (graph, leaks) in [(SECRET, false), (PUBLIC, true)] {
+            let dir = TempDir::new().unwrap();
+            let storage = create(&dir, false, false);
+            let mut t = storage.start_transaction().unwrap();
+            quads(graph).iter().for_each(|q| t.insert(q.as_ref()));
+            t.commit().unwrap();
+
+            // What an attacker without the key can decode: every plain column
+            // family, whatever the block compression.
+            let readable = PLAIN_CFS
+                .into_iter()
+                .chain(VAULT_PLAIN_CFS)
+                .chain([DEFAULT_CF])
+                .flat_map(|cf| entries(&storage, cf))
+                .collect::<Entries>();
+            for needle in needles() {
+                if !leaks || needle != b"s.example" {
+                    assert_eq!(
+                        contains(&readable, &needle),
+                        leaks,
+                        "{graph}: {:?}",
+                        String::from_utf8_lossy(&needle)
+                    );
+                }
+            }
+            drop(storage);
+            // Raw files, journal included
+            for needle in ["zq-a-long-literal", "zq-short", "zq-subj"] {
+                assert_eq!(
+                    files_contain(dir.path(), needle.as_bytes()),
+                    leaks,
+                    "{graph}: {needle} in the files"
+                );
+            }
+        }
+    }
+
+    // Until their phase lands, the other write paths must refuse vaulted graphs
+    // instead of writing them in plain or silently doing nothing.
+
+    #[test]
+    fn bulk_loader_refuses_vaulted_graphs() {
+        let dir = TempDir::new().unwrap();
+        let storage = create(&dir, false, false);
+        let mut loader = storage.bulk_loader();
+        loader.load_batch(quads(PUBLIC), 1).unwrap();
+        loader.commit().unwrap();
+        assert_eq!(storage.snapshot().len().unwrap(), 3);
+
+        let mut loader = storage.bulk_loader();
+        loader.load_batch(quads(SECRET), 1).unwrap();
+        assert!(loader.commit().is_err());
+        assert_no_vault_data(&storage, "after a refused bulk load");
+        assert_eq!(storage.snapshot().len().unwrap(), 3);
+    }
+
+    #[test]
+    fn readable_transaction_refuses_to_clear_what_it_cannot_read() {
+        let dir = TempDir::new().unwrap();
+        let storage = create(&dir, false, false);
+        let mut t = storage.start_readable_transaction().unwrap();
+        for quad in quads(PUBLIC) {
+            t.insert(quad.as_ref());
+        }
+        t.clear_graph(PUBLIC.into()).unwrap();
+        t.remove_named_graph(PUBLIC.into()).unwrap();
+        assert!(t.clear_graph(SECRET.into()).is_err());
+        assert!(t.remove_named_graph(SECRET.into()).is_err());
+        assert!(t.clear_all_named_graphs().is_err());
+        assert!(t.remove_all_named_graphs().is_err());
+        assert!(t.clear_all_graphs().is_err());
+        assert!(t.clear().is_err());
+    }
+
+    #[test]
+    fn write_only_transaction_clears_both_sides() {
+        let dir = TempDir::new().unwrap();
+        let storage = create(&dir, true, false);
+        let fill = || {
+            let mut t = storage.start_transaction().unwrap();
+            for graph in [SECRET.into(), PUBLIC.into(), GraphName::DefaultGraph] {
+                quads(graph).iter().for_each(|q| t.insert(q.as_ref()));
+            }
+            t.commit().unwrap();
+        };
+        let counts = || {
+            [
+                "vault_spog",
+                "vault_dspo",
+                "vault_graphs",
+                SPOG_CF,
+                GRAPHS_CF,
+            ]
+            .map(|cf| entries(&storage, cf).len())
+        };
+        fill();
+        assert_eq!(counts(), [3, 3, 1, 3, 1]);
+        let mut t = storage.start_transaction().unwrap();
+        t.clear_default_graph();
+        t.commit().unwrap();
+        assert_eq!(counts(), [3, 0, 1, 3, 1]);
+        fill();
+        let mut t = storage.start_transaction().unwrap();
+        t.clear_all_named_graphs();
+        t.commit().unwrap();
+        assert_eq!(counts(), [0, 3, 1, 0, 1]);
+        fill();
+        let mut t = storage.start_transaction().unwrap();
+        t.clear();
+        t.commit().unwrap();
+        assert_empty(&storage, &VAULT_PLAIN_CFS, "after clear");
+        assert_empty(&storage, &PLAIN_CFS[1..], "after clear");
+    }
+}
