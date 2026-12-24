@@ -214,13 +214,13 @@ impl VaultState {
         id
     }
 
-    /// Calls `f` with the key of the quad in each index, in the default graph
+    /// Calls `visit` with the key of the quad in each index, in the default graph
     /// indexes if there is no graph id.
     fn for_each_key(
         &self,
         [s, p, o]: [VaultId; 3],
         g: Option<VaultId>,
-        mut f: impl FnMut(&ColumnFamily, &[u8]),
+        mut visit: impl FnMut(&ColumnFamily, &[u8]),
     ) {
         if let Some(g) = g {
             for (cf, order) in &self.quad_cfs {
@@ -230,7 +230,7 @@ impl VaultState {
                     QuadPosition::O => o.0,
                     QuadPosition::G => g.0,
                 });
-                f(cf, key.as_flattened());
+                visit(cf, key.as_flattened());
             }
         } else {
             for (cf, order) in &self.triple_cfs {
@@ -239,7 +239,7 @@ impl VaultState {
                     QuadPosition::P => p.0,
                     QuadPosition::O => o.0,
                 });
-                f(cf, key.as_flattened());
+                visit(cf, key.as_flattened());
             }
         }
     }
