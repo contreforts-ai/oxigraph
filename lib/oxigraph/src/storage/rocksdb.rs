@@ -3525,7 +3525,7 @@ mod vault_write_tests {
         let mut t = storage.start_transaction().unwrap();
         t.clear();
         t.commit().unwrap();
-        assert_empty(&storage, &VAULT_PLAIN_CFS, "after clear");
+        assert_no_vault_data(&storage, "after clear");
         assert_empty(&storage, &PLAIN_CFS[1..], "after clear");
     }
 }
