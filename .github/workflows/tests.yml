@@ -5,10 +5,12 @@ on:
     branches:
       - main
       - "0.5"
+      - "0.5.x"
   push:
     branches:
       - main
       - "0.5"
+      - "0.5.x"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
