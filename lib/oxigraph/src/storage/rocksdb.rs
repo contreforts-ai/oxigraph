@@ -64,8 +64,10 @@ const VAULT_TERMS_CF: &str = "vault_terms";
 #[cfg(feature = "vault")]
 const VAULT_META_CF: &str = "vault_meta";
 #[cfg(feature = "vault")]
+const VAULT_GRAPHS_CF: &str = "vault_graphs";
+#[cfg(feature = "vault")]
 const VAULT_PLAIN_CFS: [&str; 10] = [
-    "vault_graphs",
+    VAULT_GRAPHS_CF,
     "vault_spog",
     "vault_posg",
     "vault_ospg",
@@ -81,7 +83,7 @@ const VAULT_PLAIN_CFS: [&str; 10] = [
 /// uniform, so unlike the encoded terms of the plain indexes a key may start
 /// with `0xFF`: this is longer than any key, hence greater than all of them.
 #[cfg(feature = "vault")]
-const VAULT_KEYS_END: [u8; 65] = [u8::MAX; 65];
+const VAULT_KEYS_END: [u8; 81] = [u8::MAX; 81];
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RocksDbStorageOptions {
@@ -128,9 +130,9 @@ struct VaultState {
     terms_cf: ColumnFamily,
     graphs_cf: ColumnFamily,
     /// Indexes of the named graphs, with the order of their keys.
-    quad_cfs: [(ColumnFamily, [QuadPosition; 4]); 6],
+    quad_indexes: [VaultIndex<4>; 6],
     /// Indexes of the default graph, with the order of their keys.
-    triple_cfs: [(ColumnFamily, [QuadPosition; 3]); 3],
+    triple_indexes: [VaultIndex<3>; 3],
 }
 
 #[cfg(feature = "vault")]
@@ -142,6 +144,25 @@ enum QuadPosition {
     G,
 }
 
+/// An index of the vault. Its keys are ids in the given order, then a tag.
+#[cfg(feature = "vault")]
+struct VaultIndex<const N: usize> {
+    name: &'static str,
+    cf: ColumnFamily,
+    order: [QuadPosition; N],
+}
+
+#[cfg(feature = "vault")]
+impl<const N: usize> VaultIndex<N> {
+    fn new(db: &Db, name: &'static str, order: [QuadPosition; N]) -> Result<Self, StorageError> {
+        Ok(Self {
+            name,
+            cf: db.column_family(name)?,
+            order,
+        })
+    }
+}
+
 #[cfg(feature = "vault")]
 impl VaultState {
     fn new(db: &Db, policy: VaultPolicy, hasher: VaultHasher) -> Result<Self, StorageError> {
@@ -151,19 +172,19 @@ impl VaultState {
             policy,
             hasher,
             terms_cf: db.column_family(VAULT_TERMS_CF)?,
-            graphs_cf: db.column_family("vault_graphs")?,
-            quad_cfs: [
-                (db.column_family("vault_spog")?, [S, P, O, G]),
-                (db.column_family("vault_posg")?, [P, O, S, G]),
-                (db.column_family("vault_ospg")?, [O, S, P, G]),
-                (db.column_family("vault_gspo")?, [G, S, P, O]),
-                (db.column_family("vault_gpos")?, [G, P, O, S]),
-                (db.column_family("vault_gosp")?, [G, O, S, P]),
+            graphs_cf: db.column_family(VAULT_GRAPHS_CF)?,
+            quad_indexes: [
+                VaultIndex::new(db, "vault_spog", [S, P, O, G])?,
+                VaultIndex::new(db, "vault_posg", [P, O, S, G])?,
+                VaultIndex::new(db, "vault_ospg", [O, S, P, G])?,
+                VaultIndex::new(db, "vault_gspo", [G, S, P, O])?,
+                VaultIndex::new(db, "vault_gpos", [G, P, O, S])?,
+                VaultIndex::new(db, "vault_gosp", [G, O, S, P])?,
             ],
-            triple_cfs: [
-                (db.column_family("vault_dspo")?, [S, P, O]),
-                (db.column_family("vault_dpos")?, [P, O, S]),
-                (db.column_family("vault_dosp")?, [O, S, P]),
+            triple_indexes: [
+                VaultIndex::new(db, "vault_dspo", [S, P, O])?,
+                VaultIndex::new(db, "vault_dpos", [P, O, S])?,
+                VaultIndex::new(db, "vault_dosp", [O, S, P])?,
             ],
         })
     }
@@ -199,7 +220,10 @@ impl VaultState {
         graph_name: NamedOrBlankNodeRef<'_>,
     ) -> VaultId {
         let id = self.insert_term(sink, graph_name.into(), &graph_name.into());
-        sink.insert_key(&self.graphs_cf, &id.0);
+        sink.insert_key(
+            &self.graphs_cf,
+            &self.hasher.entry_key(VAULT_GRAPHS_CF, &id.0),
+        );
         id
     }
 
@@ -223,23 +247,29 @@ impl VaultState {
         mut visit: impl FnMut(&ColumnFamily, &[u8]),
     ) {
         if let Some(g) = g {
-            for (cf, order) in &self.quad_cfs {
-                let key = order.map(|position| match position {
+            for index in &self.quad_indexes {
+                let ids = index.order.map(|position| match position {
                     QuadPosition::S => s.0,
                     QuadPosition::P => p.0,
                     QuadPosition::O => o.0,
                     QuadPosition::G => g.0,
                 });
-                visit(cf, key.as_flattened());
+                visit(
+                    &index.cf,
+                    &self.hasher.entry_key(index.name, ids.as_flattened()),
+                );
             }
         } else {
-            for (cf, order) in &self.triple_cfs {
-                let key = order.map(|position| match position {
+            for index in &self.triple_indexes {
+                let ids = index.order.map(|position| match position {
                     QuadPosition::S | QuadPosition::G => s.0,
                     QuadPosition::P => p.0,
                     QuadPosition::O => o.0,
                 });
-                visit(cf, key.as_flattened());
+                visit(
+                    &index.cf,
+                    &self.hasher.entry_key(index.name, ids.as_flattened()),
+                );
             }
         }
     }
@@ -1535,8 +1565,9 @@ impl RocksDbStorageTransaction<'_> {
         IndexSet::new(self.storage).clear_default_graph(&mut self.transaction);
         #[cfg(feature = "vault")]
         if let Some(vault) = &self.storage.vault {
-            for (cf, _) in &vault.triple_cfs {
-                self.transaction.remove_range(cf, &[], &VAULT_KEYS_END);
+            for index in &vault.triple_indexes {
+                self.transaction
+                    .remove_range(&index.cf, &[], &VAULT_KEYS_END);
             }
         }
     }
@@ -1545,8 +1576,9 @@ impl RocksDbStorageTransaction<'_> {
         IndexSet::new(self.storage).clear_all_named_graphs(&mut self.transaction);
         #[cfg(feature = "vault")]
         if let Some(vault) = &self.storage.vault {
-            for (cf, _) in &vault.quad_cfs {
-                self.transaction.remove_range(cf, &[], &VAULT_KEYS_END);
+            for index in &vault.quad_indexes {
+                self.transaction
+                    .remove_range(&index.cf, &[], &VAULT_KEYS_END);
             }
         }
     }

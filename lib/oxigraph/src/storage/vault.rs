@@ -16,6 +16,8 @@ use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
 const TERM_DOMAIN: &[u8] = b"oxigraph-vault-term-v1\0";
+const ENTRY_DOMAIN: &[u8] = b"oxigraph-vault-entry-v1\0";
+const ENTRY_TAG_LEN: usize = 16;
 const POLICY_VERSION: u8 = 1;
 const RECORD_VERSION: u8 = 1;
 const RECORD_BLOCK: usize = 32;
@@ -169,7 +171,12 @@ pub const META_RECORD_COUNT: usize = 3;
 /// The `format` record: on-disk vault format, term id algorithm, `vault_terms`
 /// record version and padding block. Compared byte for byte: any difference
 /// is an unknown format and is refused.
-pub const FORMAT_RECORD: &[u8] = b"format=1\nid_alg=hmac-sha256-128\nrecord=1\npad=32\n";
+///
+/// `checksum=none`: removed index entries are not detected yet. A store with
+/// index checksums will have another value here, so neither build opens the
+/// stores of the other.
+pub const FORMAT_RECORD: &[u8] =
+    b"format=1\nid_alg=hmac-sha256-128\nrecord=1\npad=32\nentry_tag=hmac-sha256-128\nchecksum=none\n";
 
 fn corrupt_meta(msg: &str) -> StorageError {
     CorruptionError::msg(format!("Invalid vault_meta: {msg}")).into()
@@ -221,6 +228,44 @@ impl VaultHasher {
         let mut id = [0; 16];
         id.copy_from_slice(&full[..16]);
         VaultId(id)
+    }
+
+    /// Key of an entry of the vault index `index`: `ids`, then the tag
+    /// `HMAC-SHA256(k_id, "oxigraph-vault-entry-v1\0" || len(index) || index || ids)[..16]`.
+    /// The tag is last, so that prefix scans on the ids work, and depends only
+    /// on the entry, so that a removal can compute the key.
+    pub fn entry_key(&self, index: &str, ids: &[u8]) -> Vec<u8> {
+        let mut key = Vec::with_capacity(ids.len() + ENTRY_TAG_LEN);
+        key.extend_from_slice(ids);
+        let tag = self.entry_mac(index, ids).finalize().into_bytes();
+        key.extend_from_slice(&tag[..ENTRY_TAG_LEN]);
+        key
+    }
+
+    /// The ids of an entry read from the vault index `index`, or an error if
+    /// this store did not write it there. The check is constant-time.
+    pub fn check_entry<'a>(&self, index: &str, key: &'a [u8]) -> Result<&'a [u8], StorageError> {
+        key.split_last_chunk::<ENTRY_TAG_LEN>()
+            .filter(|(ids, tag)| {
+                self.entry_mac(index, ids)
+                    .verify_truncated_left(&tag[..])
+                    .is_ok()
+            })
+            .map(|(ids, _)| ids)
+            .ok_or_else(|| {
+                CorruptionError::msg(format!("Invalid entry in the vault index {index}")).into()
+            })
+    }
+
+    #[expect(clippy::expect_used)]
+    fn entry_mac(&self, index: &str, ids: &[u8]) -> Hmac<Sha256> {
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.k_id[..])
+            .expect("HMAC accepts any key length");
+        mac.update(ENTRY_DOMAIN);
+        mac.update(&[u8::try_from(index.len()).expect("index names are short")]);
+        mac.update(index.as_bytes());
+        mac.update(ids);
+        mac
     }
 
     /// Constant-time check of a key against the plain term bytes.
