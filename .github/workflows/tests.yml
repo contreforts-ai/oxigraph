@@ -9,6 +9,7 @@ on:
     branches:
       - main
       - next
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -297,6 +298,15 @@ jobs:
       - run: bash .github/workflows/install_rocksdb.sh
       - run: cargo test --tests --package oxigraph --features oxrocksdb-sys/pkg-config
 
+  test_oxnative:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - run: cargo test -p oxigraph --no-default-features --features oxnative
+
   test_wasip1:
     runs-on: ubuntu-latest
     steps:
@@ -490,6 +500,7 @@ jobs:
       - run: python lints/test_debian_compatibility.py
 
   codspeed:
+    if: github.repository == 'oxigraph/oxigraph'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -515,6 +526,7 @@ jobs:
           mode: simulation
 
   codspeed_testsuite:
+    if: github.repository == 'oxigraph/oxigraph'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -534,6 +546,7 @@ jobs:
           mode: simulation
 
   codecov:
+    if: github.repository == 'oxigraph/oxigraph'
     runs-on: ubuntu-latest
     permissions:
       contents: read
