@@ -17,6 +17,7 @@ permissions: {}
 
 jobs:
   python_sdist:
+    if: github.repository == 'oxigraph/oxigraph'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
@@ -48,6 +49,7 @@ jobs:
       - run: uvx twine check target/wheels/*
 
   wheel_linux:
+    if: github.repository == 'oxigraph/oxigraph'
     strategy:
       matrix:
         include:
@@ -93,6 +95,7 @@ jobs:
       - run: uvx twine check target/wheels/*
 
   wheel_linux_musl:
+    if: github.repository == 'oxigraph/oxigraph'
     strategy:
       matrix:
         include:
@@ -121,6 +124,7 @@ jobs:
       - run: uvx twine check target/wheels/*
 
   wheel_mac:
+    if: github.repository == 'oxigraph/oxigraph'
     strategy:
       matrix:
         include:
@@ -181,6 +185,7 @@ jobs:
       - run: uvx twine check target/wheels/*
 
   wheel_windows:
+    if: github.repository == 'oxigraph/oxigraph'
     strategy:
       matrix:
         include:
@@ -234,7 +239,7 @@ jobs:
       - run: uvx twine check target/wheels/*
 
   publish_pyoxigraph_pypi:
-    if: github.event_name == 'release'
+    if: github.repository == 'oxigraph/oxigraph' && github.event_name == 'release'
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -259,7 +264,7 @@ jobs:
           skip-existing: true
 
   publish_oxigraph_pypi:
-    if: github.event_name == 'release'
+    if: github.repository == 'oxigraph/oxigraph' && github.event_name == 'release'
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -285,7 +290,7 @@ jobs:
 
   npm_tarball:
     runs-on: ubuntu-latest
-    if: github.event_name == 'release' || github.ref == 'refs/heads/main'
+    if: github.repository == 'oxigraph/oxigraph' && (github.event_name == 'release' || github.ref == 'refs/heads/main')
     permissions:
       id-token: write
     steps:
@@ -315,7 +320,7 @@ jobs:
 
   docker:
     runs-on: ubuntu-latest
-    if: github.event_name == 'release' || github.ref == 'refs/heads/main'
+    if: github.repository == 'oxigraph/oxigraph' && (github.event_name == 'release' || github.ref == 'refs/heads/main')
     permissions:
       id-token: write
       packages: write
@@ -373,7 +378,7 @@ jobs:
         if: github.event_name == 'release'
 
   publish_crates:
-    if: github.event_name == 'release'
+    if: github.repository == 'oxigraph/oxigraph' && github.event_name == 'release'
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -467,7 +472,7 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
   full_archive:
-    if: github.event_name == 'release'
+    if: github.repository == 'oxigraph/oxigraph' && github.event_name == 'release'
     runs-on: ubuntu-latest
     permissions:
       contents: write
