@@ -86,7 +86,7 @@ wkt = "0.14"
 
 # Pure-Rust storage backend, maintained in its own repository. Pinned by rev,
 # so that updating it is a deliberate change.
-oxnative = { git = "https://github.com/ds-labs-org/oxnative", rev = "4849ac2f7dc2e807ad24bb7bc61ef1b6f0c9e19c" }
+oxnative = { git = "https://github.com/ds-labs-org/oxnative", rev = "12edfc379aa822fe4b6a0434c1bb88a4fd8bb7d0" }
 
 # Internal dependencies
 oxigraph = { version = "=0.6.0-dev", path = "lib/oxigraph", default-features = false }
