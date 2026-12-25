@@ -84,8 +84,9 @@ wasm-bindgen = "0.2.121"
 wasm-bindgen-futures = "0.4.71"
 wkt = "0.14"
 
-# Pure-Rust storage backend, maintained in its own repository
-oxnative = { git = "https://github.com/ds-labs-org/oxnative", branch = "main" }
+# Pure-Rust storage backend, maintained in its own repository. Pinned by rev,
+# so that updating it is a deliberate change.
+oxnative = { git = "https://github.com/ds-labs-org/oxnative", rev = "4849ac2f7dc2e807ad24bb7bc61ef1b6f0c9e19c" }
 
 # Internal dependencies
 oxigraph = { version = "=0.6.0-dev", path = "lib/oxigraph", default-features = false }
