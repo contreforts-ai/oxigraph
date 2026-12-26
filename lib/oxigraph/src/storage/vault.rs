@@ -68,7 +68,7 @@ fn read_bytes<'a>(buf: &mut &'a [u8], len: u64) -> Result<&'a [u8], StorageError
 }
 
 /// Which graphs are stored in the vault. Fixed when the store is created.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VaultPolicy {
     /// Graphs vaulted by exact IRI.
     pub graphs: BTreeSet<String>,
@@ -78,6 +78,18 @@ pub struct VaultPolicy {
     pub default_graph: bool,
     /// Whether every blank-node graph is vaulted.
     pub blank_node_graphs: bool,
+}
+
+/// Vaults no graph but the blank-node ones.
+impl Default for VaultPolicy {
+    fn default() -> Self {
+        Self {
+            graphs: BTreeSet::new(),
+            graph_prefixes: BTreeSet::new(),
+            default_graph: false,
+            blank_node_graphs: true,
+        }
+    }
 }
 
 impl VaultPolicy {
@@ -513,6 +525,13 @@ mod tests {
     }
 
     #[test]
+    fn blank_node_graphs_are_vaulted_by_default() {
+        let policy = VaultPolicy::default();
+        assert!(policy.is_vaulted(BlankNode::default().as_ref().into()));
+        assert!(!policy.is_vaulted(GraphNameRef::DefaultGraph));
+    }
+
+    #[test]
     fn policy_exact_prefix_default_bnode_matching() {
         let p = VaultPolicy {
             graphs: set(&["http://e/exact"]),
@@ -546,6 +565,7 @@ mod tests {
         // empty prefix vaults every named graph, and nothing else
         let p3 = VaultPolicy {
             graph_prefixes: set(&[""]),
+            blank_node_graphs: false,
             ..VaultPolicy::default()
         };
         assert!(p3.is_vaulted(GraphNameRef::NamedNode(named("http://x").as_ref())));
@@ -562,7 +582,10 @@ mod tests {
             default_graph: true,
             blank_node_graphs: false,
         };
-        let mut b = VaultPolicy::default();
+        let mut b = VaultPolicy {
+            blank_node_graphs: false,
+            ..VaultPolicy::default()
+        };
         for g in ["g3", "g1", "g2"] {
             b.graphs.insert(g.into());
         }

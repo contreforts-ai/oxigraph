@@ -79,6 +79,14 @@ enum StorageKind {
 }
 
 impl Storage {
+    /// For tests: the public API cannot open a vault yet.
+    #[cfg(all(test, feature = "vault"))]
+    pub(crate) fn from_rocksdb(storage: RocksDbStorage) -> Self {
+        Self {
+            kind: StorageKind::RocksDb(storage),
+        }
+    }
+
     #[expect(clippy::unnecessary_wraps)]
     pub fn new() -> Result<Self, StorageError> {
         Ok(Self {

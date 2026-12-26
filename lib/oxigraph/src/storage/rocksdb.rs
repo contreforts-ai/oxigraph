@@ -830,16 +830,68 @@ pub struct RocksDbStorageReader<'a> {
 }
 
 impl<'a> RocksDbStorageReader<'a> {
+    /// Vaulted quads cannot be read yet: refuses a read that should return
+    /// some, rather than answering as if they did not exist.
+    #[cfg_attr(
+        not(feature = "vault"),
+        expect(clippy::unused_self, clippy::unnecessary_wraps)
+    )]
+    fn check_readable(&self, graph_name: Option<&EncodedTerm>) -> Result<(), StorageError> {
+        #[cfg(not(feature = "vault"))]
+        let _: Option<&EncodedTerm> = graph_name;
+        #[cfg(feature = "vault")]
+        if let Some(vault) = &self.storage.vault {
+            let found = match graph_name {
+                Some(EncodedTerm::DefaultGraph) => self.has_vaulted_default_graph_quads(vault)?,
+                Some(graph_name) => self.is_vaulted_named_graph(vault, graph_name)?,
+                None => {
+                    self.has_vaulted_default_graph_quads(vault)?
+                        || !self.reader.is_empty(&vault.graphs_cf)?
+                }
+            };
+            if found {
+                return Err(vault_unsupported());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "vault")]
+    fn has_vaulted_default_graph_quads(&self, vault: &VaultState) -> Result<bool, StorageError> {
+        Ok(!self.reader.is_empty(&vault.triple_indexes[0].cf)?)
+    }
+
+    #[cfg(feature = "vault")]
+    fn is_vaulted_named_graph(
+        &self,
+        vault: &VaultState,
+        graph_name: &EncodedTerm,
+    ) -> Result<bool, StorageError> {
+        let id = vault.hasher.id(graph_name);
+        let key = vault.hasher.entry_key(VAULT_GRAPHS_CF, &id.0);
+        self.reader.contains_key(&vault.graphs_cf, &key)
+    }
+
     pub fn len(&self) -> Result<usize, StorageError> {
+        self.check_readable(None)?;
         Ok(self.reader.len(&self.storage.gspo_cf)? + self.reader.len(&self.storage.dspo_cf)?)
     }
 
     pub fn is_empty(&self) -> Result<bool, StorageError> {
+        #[cfg(feature = "vault")]
+        if let Some(vault) = &self.storage.vault {
+            if self.has_vaulted_default_graph_quads(vault)?
+                || !self.reader.is_empty(&vault.quad_indexes[0].cf)?
+            {
+                return Ok(false);
+            }
+        }
         Ok(self.reader.is_empty(&self.storage.gspo_cf)?
             && self.reader.is_empty(&self.storage.dspo_cf)?)
     }
 
     pub fn contains(&self, quad: &EncodedQuad) -> Result<bool, StorageError> {
+        self.check_readable(Some(&quad.graph_name))?;
         let mut buffer = Vec::with_capacity(4 * WRITTEN_TERM_MAX_SIZE);
         if quad.graph_name.is_default_graph() {
             write_spo_quad(&mut buffer, quad);
@@ -857,6 +909,9 @@ impl<'a> RocksDbStorageReader<'a> {
         object: Option<&EncodedTerm>,
         graph_name: Option<&EncodedTerm>,
     ) -> RocksDbChainedDecodingQuadIterator<'a> {
+        if let Err(e) = self.check_readable(graph_name) {
+            return RocksDbChainedDecodingQuadIterator::error(e, self.dspo_quads(&[]));
+        }
         match subject {
             Some(subject) => match predicate {
                 Some(predicate) => match object {
@@ -914,6 +969,9 @@ impl<'a> RocksDbStorageReader<'a> {
     }
 
     pub fn quads(&self) -> RocksDbChainedDecodingQuadIterator<'a> {
+        if let Err(e) = self.check_readable(None) {
+            return RocksDbChainedDecodingQuadIterator::error(e, self.dspo_quads(&[]));
+        }
         RocksDbChainedDecodingQuadIterator::pair(self.dspo_quads(&[]), self.gspo_quads(&[]))
     }
 
@@ -1084,7 +1142,19 @@ impl<'a> RocksDbStorageReader<'a> {
     }
 
     pub fn named_graphs(&self) -> RocksDbDecodingGraphIterator<'a> {
+        #[cfg_attr(not(feature = "vault"), expect(unused_mut))]
+        let mut error = None;
+        #[cfg(feature = "vault")]
+        if let Some(vault) = &self.storage.vault {
+            error = match self.reader.is_empty(&vault.graphs_cf) {
+                Ok(true) => None,
+                Ok(false) => Some(vault_unsupported()),
+                Err(e) => Some(e),
+            };
+        }
         RocksDbDecodingGraphIterator {
+            refused: error.is_some(),
+            error,
             iter: self.reader.iter(&self.storage.graphs_cf),
         }
     }
@@ -1094,9 +1164,7 @@ impl<'a> RocksDbStorageReader<'a> {
         // would make `DROP SILENT` and `CLEAR SILENT` succeed without removing them
         #[cfg(feature = "vault")]
         if let Some(vault) = &self.storage.vault {
-            let id = vault.hasher.id(graph_name);
-            let key = vault.hasher.entry_key(VAULT_GRAPHS_CF, &id.0);
-            if self.reader.contains_key(&vault.graphs_cf, &key)? {
+            if self.is_vaulted_named_graph(vault, graph_name)? {
                 return Ok(true);
             }
         }
@@ -1271,6 +1339,9 @@ impl<'a> RocksDbStorageReader<'a> {
 
 #[must_use]
 pub struct RocksDbChainedDecodingQuadIterator<'a> {
+    /// Returned instead of any quad.
+    error: Option<StorageError>,
+    refused: bool,
     first: RocksDbDecodingQuadIterator<'a>,
     second: Option<RocksDbDecodingQuadIterator<'a>>,
 }
@@ -1278,6 +1349,8 @@ pub struct RocksDbChainedDecodingQuadIterator<'a> {
 impl<'a> RocksDbChainedDecodingQuadIterator<'a> {
     fn new(first: RocksDbDecodingQuadIterator<'a>) -> Self {
         Self {
+            error: None,
+            refused: false,
             first,
             second: None,
         }
@@ -1288,8 +1361,20 @@ impl<'a> RocksDbChainedDecodingQuadIterator<'a> {
         second: RocksDbDecodingQuadIterator<'a>,
     ) -> Self {
         Self {
+            error: None,
+            refused: false,
             first,
             second: Some(second),
+        }
+    }
+
+    /// Yields `error`, then ends. `unread` only fills the place of an iterator.
+    fn error(error: StorageError, unread: RocksDbDecodingQuadIterator<'a>) -> Self {
+        Self {
+            error: Some(error),
+            refused: true,
+            first: unread,
+            second: None,
         }
     }
 }
@@ -1298,6 +1383,9 @@ impl Iterator for RocksDbChainedDecodingQuadIterator<'_> {
     type Item = Result<EncodedQuad, StorageError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.refused {
+            return self.error.take().map(Err);
+        }
         if let Some(result) = self.first.next() {
             Some(result)
         } else if let Some(second) = &mut self.second {
@@ -1328,6 +1416,9 @@ impl Iterator for RocksDbDecodingQuadIterator<'_> {
 
 #[must_use]
 pub struct RocksDbDecodingGraphIterator<'a> {
+    /// Returned instead of any graph.
+    error: Option<StorageError>,
+    refused: bool,
     iter: Iter<'a>,
 }
 
@@ -1335,6 +1426,9 @@ impl Iterator for RocksDbDecodingGraphIterator<'_> {
     type Item = Result<EncodedTerm, StorageError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.refused {
+            return self.error.take().map(Err);
+        }
         if let Err(e) = self.iter.status() {
             return Some(Err(e));
         }
@@ -3069,11 +3163,15 @@ mod vault_open_tests {
 
 #[cfg(test)]
 #[cfg(feature = "vault")]
-#[expect(clippy::needless_for_each)]
+#[expect(clippy::needless_for_each, clippy::assertions_on_result_states)]
 mod vault_write_tests {
     use super::*;
+    use crate::io::RdfFormat;
     use crate::model::{BlankNodeRef, GraphName, Literal, NamedNode, NamedNodeRef, Term};
+    use crate::sparql::SparqlEvaluator;
+    use crate::storage::Storage;
     use crate::storage::vault::{VaultId, decode_record};
+    use crate::store::Store;
     use std::collections::BTreeSet;
     use tempfile::TempDir;
 
@@ -3251,6 +3349,99 @@ mod vault_write_tests {
                     .any(|w| w == needle)
             }
         })
+    }
+
+    /// A store with quads in the plain graph [`PUBLIC`] and in `graph`, vaulted.
+    fn store_with(dir: &TempDir, graph: GraphName) -> Store {
+        let storage = create(dir, graph.is_default_graph(), false);
+        let mut t = storage.start_transaction().unwrap();
+        for quad in quads(PUBLIC).into_iter().chain(quads(graph)) {
+            t.insert(quad.as_ref());
+        }
+        t.commit().unwrap();
+        Store::from_storage(Storage::from_rocksdb(storage))
+    }
+
+    fn update(store: &Store, update: &str) -> Result<(), String> {
+        SparqlEvaluator::new()
+            .parse_update(update)
+            .map_err(|e| e.to_string())?
+            .on_store(store)
+            .execute()
+            .map_err(|e| e.to_string())
+    }
+
+    fn count(store: &Store, graph: GraphNameRef<'_>) -> usize {
+        store
+            .quads_for_pattern(None, None, None, Some(graph))
+            .map(Result::unwrap)
+            .count()
+    }
+
+    #[test]
+    fn updates_reading_vaulted_quads_fail_and_change_nothing() {
+        let s = "<http://s.example/g>";
+        let p = "<http://p.example/g>";
+        for (graph, updates) in [
+            (
+                GraphName::from(SECRET),
+                vec![
+                    format!("COPY {s} TO {p}"),
+                    format!("COPY SILENT {s} TO {p}"),
+                    format!("MOVE {s} TO {p}"),
+                    format!("ADD {s} TO {p}"),
+                    format!("DELETE WHERE {{ GRAPH {s} {{ ?s ?p ?o }} }}"),
+                    format!("WITH {s} DELETE {{ ?s ?p ?o }} WHERE {{ ?s ?p ?o }}"),
+                    "DELETE WHERE { GRAPH ?g { ?s ?p ?o } }".to_owned(),
+                ],
+            ),
+            (
+                GraphName::DefaultGraph,
+                vec![
+                    format!("COPY DEFAULT TO {p}"),
+                    "DELETE WHERE { ?s ?p ?o }".to_owned(),
+                ],
+            ),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let store = store_with(&dir, graph);
+            for u in updates {
+                assert!(update(&store, &u).is_err(), "{u}");
+                assert_eq!(count(&store, PUBLIC.into()), 3, "{u}");
+            }
+            // What does not read the vault still works
+            update(
+                &store,
+                &format!("DELETE WHERE {{ GRAPH {p} {{ ?s ?p ?o }} }}"),
+            )
+            .unwrap();
+            assert_eq!(count(&store, PUBLIC.into()), 0);
+        }
+    }
+
+    #[test]
+    fn reads_that_would_miss_vaulted_quads_fail() {
+        for graph in [GraphName::from(SECRET), GraphName::DefaultGraph] {
+            let dir = TempDir::new().unwrap();
+            let store = store_with(&dir, graph.clone());
+            let quad = quads(graph.clone()).remove(0);
+            assert!(store.len().is_err());
+            assert!(!store.is_empty().unwrap());
+            assert!(store.contains(&quad).is_err());
+            assert!(store.iter().next().unwrap().is_err());
+            assert!(
+                store
+                    .quads_for_pattern(None, None, None, Some(graph.as_ref()))
+                    .next()
+                    .unwrap()
+                    .is_err()
+            );
+            assert!(store.dump_to_writer(RdfFormat::NQuads, Vec::new()).is_err());
+            if !graph.is_default_graph() {
+                assert!(store.named_graphs().next().unwrap().is_err());
+            }
+            assert_eq!(count(&store, PUBLIC.into()), 3);
+        }
     }
 
     #[test]

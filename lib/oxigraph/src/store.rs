@@ -165,6 +165,12 @@ impl From<StoreOptions> for StorageOptions {
 }
 
 impl Store {
+    /// For tests: the public API cannot open a vault yet.
+    #[cfg(all(test, feature = "vault"))]
+    pub(crate) fn from_storage(storage: Storage) -> Self {
+        Self { storage }
+    }
+
     /// New in-memory [`Store`] without RocksDB.
     pub fn new() -> Result<Self, StorageError> {
         Ok(Self {
