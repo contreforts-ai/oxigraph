@@ -383,6 +383,7 @@ pub fn decode_record(
 }
 
 #[cfg(test)]
+#[expect(clippy::panic, clippy::assertions_on_result_states)]
 mod tests {
     use super::*;
     use crate::model::{BlankNode, Literal, NamedNode, Term};
@@ -695,7 +696,7 @@ mod tests {
                 rec.len()
             })
             .collect();
-        assert!(lens.windows(2).all(|w| w[0] <= w[1]), "monotonic buckets");
+        assert!(lens.is_sorted(), "monotonic buckets");
         assert!(lens.iter().all(|l| *l >= 32));
         // minimal padding: the record is the smallest multiple of 32 holding the content
         let t: Term = Literal::new_simple_literal("x".repeat(100)).into();

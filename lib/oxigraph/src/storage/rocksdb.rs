@@ -788,7 +788,21 @@ impl RocksDbStorage {
         self.db.compact(&self.dpos_cf)?;
         self.db.compact(&self.dosp_cf)?;
         self.db.compact(&self.graphs_cf)?;
-        self.db.compact(&self.id2str_cf)
+        self.db.compact(&self.id2str_cf)?;
+        #[cfg(feature = "vault")]
+        if let Some(vault) = &self.vault {
+            self.db.compact(&vault.terms_cf)?;
+            self.db.compact(&vault.graphs_cf)?;
+            for cf in vault
+                .quad_indexes
+                .iter()
+                .map(|index| &index.cf)
+                .chain(vault.triple_indexes.iter().map(|index| &index.cf))
+            {
+                self.db.compact(cf)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn backup(&self, target_directory: &Path) -> Result<(), StorageError> {
@@ -1076,6 +1090,16 @@ impl<'a> RocksDbStorageReader<'a> {
     }
 
     pub fn contains_named_graph(&self, graph_name: &EncodedTerm) -> Result<bool, StorageError> {
+        // Vaulted graphs are only listed in the vault. Saying they do not exist
+        // would make `DROP SILENT` and `CLEAR SILENT` succeed without removing them
+        #[cfg(feature = "vault")]
+        if let Some(vault) = &self.storage.vault {
+            let id = vault.hasher.id(graph_name);
+            let key = vault.hasher.entry_key(VAULT_GRAPHS_CF, &id.0);
+            if self.reader.contains_key(&vault.graphs_cf, &key)? {
+                return Ok(true);
+            }
+        }
         self.reader
             .contains_key(&self.storage.graphs_cf, &encode_term(graph_name))
     }
@@ -2377,8 +2401,14 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "vault"))]
-#[expect(clippy::panic, clippy::unwrap_used, clippy::panic_in_result_fn)]
+#[cfg(test)]
+#[cfg(feature = "vault")]
+#[expect(
+    clippy::panic,
+    clippy::unwrap_used,
+    clippy::assertions_on_result_states,
+    clippy::needless_pass_by_value
+)]
 mod vault_open_tests {
     use super::*;
     use crate::model::NamedNodeRef;
@@ -3037,8 +3067,9 @@ mod vault_open_tests {
     }
 }
 
-#[cfg(all(test, feature = "vault"))]
-#[expect(clippy::panic, clippy::unwrap_used)]
+#[cfg(test)]
+#[cfg(feature = "vault")]
+#[expect(clippy::needless_for_each)]
 mod vault_write_tests {
     use super::*;
     use crate::model::{BlankNodeRef, GraphName, Literal, NamedNode, NamedNodeRef, Term};
@@ -3115,21 +3146,21 @@ mod vault_write_tests {
     }
 
     trait Writer {
-        fn insert(&mut self, quad: &Quad);
-        fn remove(&mut self, quad: &Quad);
-        fn insert_named_graph(&mut self, graph: NamedNodeRef<'_>);
+        fn add(&mut self, quad: &Quad);
+        fn delete(&mut self, quad: &Quad);
+        fn declare_graph(&mut self, graph: NamedNodeRef<'_>);
     }
 
     macro_rules! writer {
         ($t:ident) => {
             impl Writer for $t<'_> {
-                fn insert(&mut self, quad: &Quad) {
+                fn add(&mut self, quad: &Quad) {
                     $t::insert(self, quad.as_ref())
                 }
-                fn remove(&mut self, quad: &Quad) {
+                fn delete(&mut self, quad: &Quad) {
                     $t::remove(self, quad.as_ref())
                 }
-                fn insert_named_graph(&mut self, graph: NamedNodeRef<'_>) {
+                fn declare_graph(&mut self, graph: NamedNodeRef<'_>) {
                     $t::insert_named_graph(self, graph.into())
                 }
             }
@@ -3223,6 +3254,24 @@ mod vault_write_tests {
     }
 
     #[test]
+    fn a_vaulted_named_graph_exists_and_cannot_be_dropped_yet() {
+        let dir = TempDir::new().unwrap();
+        let storage = create(&dir, false, false);
+        let secret = EncodedTerm::from(SECRET);
+        assert!(!storage.snapshot().contains_named_graph(&secret).unwrap());
+        let mut t = storage.start_transaction().unwrap();
+        t.insert(quads(SECRET)[0].as_ref());
+        t.commit().unwrap();
+        // DROP and CLEAR do nothing when the graph does not exist: it has to be
+        // found, so that the removal is refused instead
+        assert!(storage.snapshot().contains_named_graph(&secret).unwrap());
+        let mut t = storage.start_readable_transaction().unwrap();
+        assert!(t.reader().contains_named_graph(&secret).unwrap());
+        assert!(t.remove_named_graph(SECRET.into()).is_err());
+        assert!(t.clear_graph(SECRET.into()).is_err());
+    }
+
+    #[test]
     fn vaulted_quads_only_reach_the_vault() {
         let vaulted: [(GraphName, (bool, bool)); 4] = [
             (SECRET.into(), (false, false)),
@@ -3236,7 +3285,7 @@ mod vault_write_tests {
         for (graph, policy) in vaulted {
             both(
                 policy,
-                |t| quads(graph.clone()).iter().for_each(|q| t.insert(q)),
+                |t| quads(graph.clone()).iter().for_each(|q| t.add(q)),
                 |s| {
                     assert_empty(s, &PLAIN_CFS, &graph.to_string());
                     let is_default = graph.is_default_graph();
@@ -3274,7 +3323,7 @@ mod vault_write_tests {
         ] {
             both(
                 (false, false),
-                |t| quads(graph.clone()).iter().for_each(|q| t.insert(q)),
+                |t| quads(graph.clone()).iter().for_each(|q| t.add(q)),
                 |s| {
                     assert_no_vault_data(s, &graph.to_string());
                     assert_eq!(s.snapshot().len().unwrap(), 3);
@@ -3290,8 +3339,8 @@ mod vault_write_tests {
         both(
             (true, false),
             |t| {
-                t.insert(&named);
-                t.insert(&default);
+                t.add(&named);
+                t.add(&default);
             },
             |s| {
                 for (quad, cfs) in [
@@ -3321,7 +3370,7 @@ mod vault_write_tests {
     fn every_term_of_a_vaulted_quad_has_a_record() {
         both(
             (false, false),
-            |t| quads(SECRET).iter().for_each(|q| t.insert(q)),
+            |t| quads(SECRET).iter().for_each(|q| t.add(q)),
             |s| {
                 let mut expected = BTreeSet::new();
                 for quad in quads(SECRET) {
@@ -3348,8 +3397,8 @@ mod vault_write_tests {
         both(
             (false, false),
             |t| {
-                t.insert_named_graph(SECRET);
-                t.insert_named_graph(PUBLIC);
+                t.declare_graph(SECRET);
+                t.declare_graph(PUBLIC);
             },
             |s| {
                 let id = s.vault_hasher().unwrap().id(&SECRET.into());
@@ -3373,9 +3422,9 @@ mod vault_write_tests {
                 (false, false),
                 |t| {
                     for quad in quads(removed).iter().chain(&quads(kept)) {
-                        t.insert(quad);
+                        t.add(quad);
                     }
-                    quads(removed).iter().for_each(|q| t.remove(q));
+                    quads(removed).iter().for_each(|q| t.delete(q));
                 },
                 |s| {
                     let (vault, plain) = if removed == SECRET { (0, 3) } else { (3, 0) };
@@ -3396,8 +3445,8 @@ mod vault_write_tests {
             (true, false),
             |t| {
                 let quads = quads(GraphName::DefaultGraph);
-                quads.iter().for_each(|q| t.insert(q));
-                quads.iter().for_each(|q| t.remove(q));
+                quads.iter().for_each(|q| t.add(q));
+                quads.iter().for_each(|q| t.delete(q));
             },
             |s| assert_empty(s, &VAULT_PLAIN_CFS, "after removal"),
         );

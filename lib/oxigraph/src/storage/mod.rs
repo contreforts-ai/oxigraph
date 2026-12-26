@@ -64,6 +64,13 @@ pub struct Storage {
     kind: StorageKind,
 }
 
+#[cfg_attr(
+    feature = "vault",
+    expect(
+        clippy::large_enum_variant,
+        reason = "the column family handles are larger with vaults"
+    )
+)]
 #[derive(Clone)]
 enum StorageKind {
     #[cfg(all(not(target_family = "wasm"), oxigraph_on_disk))]
@@ -201,6 +208,13 @@ pub struct StorageReader<'a> {
     kind: StorageReaderKind<'a>,
 }
 
+#[cfg_attr(
+    feature = "vault",
+    expect(
+        clippy::large_enum_variant,
+        reason = "the column family handles are larger with vaults"
+    )
+)]
 enum StorageReaderKind<'a> {
     #[cfg(all(not(target_family = "wasm"), oxigraph_on_disk))]
     RocksDb(RocksDbStorageReader<'a>),
