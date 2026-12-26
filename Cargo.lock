@@ -820,8 +820,7 @@ checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 [[package]]
 name = "fjall"
 version = "3.1.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e98f7212d748b723dcfbd43d5f166958945ad2c05ad4537fb99bcda42ad8a96"
+source = "git+https://github.com/nka11/fjall?rev=e252ecd5f7ed181118c70abd684268aab15d0092#e252ecd5f7ed181118c70abd684268aab15d0092"
 dependencies = [
  "byteorder-lite",
  "byteview",
@@ -1919,7 +1918,7 @@ dependencies = [
 [[package]]
 name = "oxnative"
 version = "0.1.0-dev"
-source = "git+https://github.com/ds-labs-org/oxnative?rev=4849ac2f7dc2e807ad24bb7bc61ef1b6f0c9e19c#4849ac2f7dc2e807ad24bb7bc61ef1b6f0c9e19c"
+source = "git+https://github.com/ds-labs-org/oxnative?rev=ebb1aac2d82b071cbd98ec9f933ad4e79aa76930#ebb1aac2d82b071cbd98ec9f933ad4e79aa76930"
 dependencies = [
  "chacha20poly1305",
  "fjall",
