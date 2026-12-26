@@ -84,6 +84,8 @@ jobs:
         working-directory: ./lib/oxigraph
       - run: cargo clippy --all-targets --no-default-features --features oxnative -- -D warnings -D clippy::all
         working-directory: ./lib/oxigraph
+      - run: cargo clippy --all-targets --no-default-features --features vault -- -D warnings -D clippy::all
+        working-directory: ./lib/oxigraph
       - run: cargo clippy --all-targets -- -D warnings -D clippy::all
         working-directory: ./python
       - run: cargo clippy --all-targets --no-default-features -- -D warnings -D clippy::all
@@ -197,6 +199,16 @@ jobs:
           submodules: true
       - uses: ./.github/actions/setup-rust
       - run: cargo test --features rdf-12
+
+  test_vault:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+      - uses: ./.github/actions/setup-rust
+      - run: cargo test --no-default-features --features vault,rdf-12
+        working-directory: ./lib/oxigraph
 
   test_linux_i686:
     runs-on: ubuntu-latest

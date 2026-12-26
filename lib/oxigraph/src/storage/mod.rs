@@ -36,6 +36,8 @@ mod rocksdb_wrapper;
 #[path = "oxnative_wrapper.rs"]
 mod rocksdb_wrapper;
 pub mod small_string;
+#[cfg(all(not(target_family = "wasm"), feature = "vault"))]
+mod vault;
 
 pub const DEFAULT_BULK_LOAD_BATCH_SIZE: usize = 1_000_000;
 
@@ -62,6 +64,13 @@ pub struct Storage {
     kind: StorageKind,
 }
 
+#[cfg_attr(
+    feature = "vault",
+    expect(
+        clippy::large_enum_variant,
+        reason = "the column family handles are larger with vaults"
+    )
+)]
 #[derive(Clone)]
 enum StorageKind {
     #[cfg(all(not(target_family = "wasm"), oxigraph_on_disk))]
@@ -70,6 +79,14 @@ enum StorageKind {
 }
 
 impl Storage {
+    /// For tests: the public API cannot open a vault yet.
+    #[cfg(all(test, feature = "vault"))]
+    pub(crate) fn from_rocksdb(storage: RocksDbStorage) -> Self {
+        Self {
+            kind: StorageKind::RocksDb(storage),
+        }
+    }
+
     #[expect(clippy::unnecessary_wraps)]
     pub fn new() -> Result<Self, StorageError> {
         Ok(Self {
@@ -199,6 +216,13 @@ pub struct StorageReader<'a> {
     kind: StorageReaderKind<'a>,
 }
 
+#[cfg_attr(
+    feature = "vault",
+    expect(
+        clippy::large_enum_variant,
+        reason = "the column family handles are larger with vaults"
+    )
+)]
 enum StorageReaderKind<'a> {
     #[cfg(all(not(target_family = "wasm"), oxigraph_on_disk))]
     RocksDb(RocksDbStorageReader<'a>),

@@ -625,6 +625,14 @@ impl Db {
         }
     }
 
+    /// Same as [`Self::new_sst_file`]: RocksDB has no sealed column families.
+    pub fn new_sst_file_for(
+        &self,
+        _column_family: &ColumnFamily,
+    ) -> Result<SstFileWriter, StorageError> {
+        self.new_sst_file()
+    }
+
     pub fn insert_stt_files(
         &self,
         ssts_for_cf: &[(ColumnFamily, PathBuf)],
@@ -1383,6 +1391,21 @@ mod tests {
         assert!(ro_reader.contains_key(&ro_default_cf, b"non-empty")?);
         assert!(!ro_reader.contains_key(&ro_default_cf, b"missing")?);
 
+        Ok(())
+    }
+
+    #[test]
+    #[expect(clippy::panic_in_result_fn)]
+    fn new_sst_file_for_ignores_the_column_family_and_loads_into_it() -> Result<(), StorageError> {
+        let dir = TempDir::new()?;
+        let db = Db::open_read_write(dir.path(), vec![], DbOptions::default())?;
+        let default_cf = db.column_family("default")?;
+        let mut file = db.new_sst_file_for(&default_cf)?;
+        file.insert(b"a", b"1")?;
+        file.insert_empty(b"b")?;
+        db.insert_stt_files(&[(default_cf.clone(), file.finish()?)])?;
+        assert!(db.contains_key(&default_cf, b"a")?);
+        assert!(db.contains_key(&default_cf, b"b")?);
         Ok(())
     }
 }

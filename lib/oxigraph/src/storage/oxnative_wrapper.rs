@@ -8,6 +8,8 @@
 
 use crate::storage::error::{CorruptionError, StorageError};
 pub use oxnative::{ColumnFamily, ColumnFamilyDefinition, DbOptions, PinnableSlice};
+#[cfg(feature = "vault")]
+pub use oxnative::{VaultKey, VaultOptions};
 use std::path::{Path, PathBuf};
 
 impl From<oxnative::KvError> for StorageError {
@@ -46,6 +48,34 @@ impl Db {
         column_families: Vec<ColumnFamilyDefinition>,
     ) -> Result<Self, StorageError> {
         Ok(Self(oxnative::Db::open_read_only(path, column_families)?))
+    }
+
+    #[cfg(feature = "vault")]
+    pub fn open_read_write_with_vault(
+        path: &Path,
+        column_families: Vec<ColumnFamilyDefinition>,
+        db_options: DbOptions,
+        vault: VaultOptions,
+    ) -> Result<Self, StorageError> {
+        Ok(Self(oxnative::Db::open_read_write_with_vault(
+            path,
+            column_families,
+            db_options,
+            vault,
+        )?))
+    }
+
+    #[cfg(feature = "vault")]
+    pub fn open_read_only_with_vault(
+        path: &Path,
+        column_families: Vec<ColumnFamilyDefinition>,
+        vault: VaultOptions,
+    ) -> Result<Self, StorageError> {
+        Ok(Self(oxnative::Db::open_read_only_with_vault(
+            path,
+            column_families,
+            vault,
+        )?))
     }
 
     pub fn is_writable(&self) -> bool {
@@ -102,8 +132,18 @@ impl Db {
         Ok(self.0.compact(column_family)?)
     }
 
+    #[cfg(all(test, feature = "vault"))]
     pub fn new_sst_file(&self) -> Result<SstFileWriter, StorageError> {
         Ok(SstFileWriter(self.0.new_sst_file()?))
+    }
+
+    /// Creates a writer for a sorted file meant for `column_family`. On a vault
+    /// database the file of a sealed column family seals its values.
+    pub fn new_sst_file_for(
+        &self,
+        column_family: &ColumnFamily,
+    ) -> Result<SstFileWriter, StorageError> {
+        Ok(SstFileWriter(self.0.new_sst_file_for(column_family)?))
     }
 
     pub fn insert_stt_files(
@@ -233,5 +273,115 @@ impl SstFileWriter {
 
     pub fn finish(self) -> Result<PathBuf, StorageError> {
         Ok(self.0.finish()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    const PLAIN: &str = "plain";
+    #[cfg(feature = "vault")]
+    const SEALED: &str = "sealed";
+
+    fn definitions(names: &[&'static str]) -> Vec<ColumnFamilyDefinition> {
+        names
+            .iter()
+            .map(|name| ColumnFamilyDefinition {
+                name,
+                use_iter: true,
+                min_prefix_size: 0,
+                unordered_writes: false,
+            })
+            .collect()
+    }
+
+    fn get_vec(db: &Db, cf: &ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        Ok(db.get(cf, key)?.map(|v| v.as_ref().to_vec()))
+    }
+
+    #[test]
+    #[expect(clippy::panic_in_result_fn)]
+    fn new_sst_file_for_plain_column_family_on_plain_db() -> Result<(), StorageError> {
+        let dir = TempDir::new()?;
+        let db = Db::open_read_write(dir.path(), definitions(&[PLAIN]), DbOptions::default())?;
+        let cf = db.column_family(PLAIN)?;
+        let mut file = db.new_sst_file_for(&cf)?;
+        file.insert(b"a", b"1")?;
+        file.insert_empty(b"b")?;
+        db.insert_stt_files(&[(cf.clone(), file.finish()?)])?;
+        assert_eq!(get_vec(&db, &cf, b"a")?.as_deref(), Some(&b"1"[..]));
+        assert!(db.contains_key(&cf, b"b")?);
+        Ok(())
+    }
+
+    #[cfg(feature = "vault")]
+    fn open_vault(dir: &Path) -> Result<Db, StorageError> {
+        Db::open_read_write_with_vault(
+            dir,
+            definitions(&[SEALED, PLAIN]),
+            DbOptions::default(),
+            VaultOptions {
+                key: VaultKey::new([7; 32]),
+                vault_column_families: vec![SEALED],
+            },
+        )
+    }
+
+    #[cfg(feature = "vault")]
+    #[test]
+    #[expect(clippy::panic_in_result_fn)]
+    fn new_sst_file_for_works_for_both_kinds_of_column_family_on_a_vault_db()
+    -> Result<(), StorageError> {
+        let dir = TempDir::new()?;
+        let db = open_vault(dir.path())?;
+        let sealed = db.column_family(SEALED)?;
+        let plain = db.column_family(PLAIN)?;
+        // The cf-less entry point does not work on a vault database.
+        assert!(db.new_sst_file().is_err());
+        let mut sealed_file = db.new_sst_file_for(&sealed)?;
+        sealed_file.insert(b"k", b"distinctive-sealed-value")?;
+        let mut plain_file = db.new_sst_file_for(&plain)?;
+        plain_file.insert(b"k", b"plain-value")?;
+        db.insert_stt_files(&[
+            (sealed.clone(), sealed_file.finish()?),
+            (plain.clone(), plain_file.finish()?),
+        ])?;
+        assert_eq!(
+            get_vec(&db, &sealed, b"k")?.as_deref(),
+            Some(&b"distinctive-sealed-value"[..])
+        );
+        assert_eq!(
+            get_vec(&db, &plain, b"k")?.as_deref(),
+            Some(&b"plain-value"[..])
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "vault")]
+    #[test]
+    #[expect(clippy::panic_in_result_fn)]
+    fn vault_entry_points_round_trip_and_check_the_key() -> Result<(), StorageError> {
+        let dir = TempDir::new()?;
+        {
+            let db = open_vault(dir.path())?;
+            let sealed = db.column_family(SEALED)?;
+            db.insert(&sealed, b"k", b"v")?;
+            db.flush()?;
+        }
+        let options = |byte| VaultOptions {
+            key: VaultKey::new([byte; 32]),
+            vault_column_families: vec![SEALED],
+        };
+        let ro =
+            Db::open_read_only_with_vault(dir.path(), definitions(&[SEALED, PLAIN]), options(7))?;
+        let sealed = ro.column_family(SEALED)?;
+        assert_eq!(get_vec(&ro, &sealed, b"k")?.as_deref(), Some(&b"v"[..]));
+        assert!(
+            Db::open_read_only_with_vault(dir.path(), definitions(&[SEALED, PLAIN]), options(8))
+                .is_err()
+        );
+        Ok(())
     }
 }
